@@ -15,6 +15,7 @@ public final class DialogSession {
     private LocalTime dueTime;
     private Integer messageId;
     private Integer promptMessageId;
+    private Integer navigationMessageId;
     private Instant updatedAt = Instant.now();
 
     public DialogState getState() { return state; }
@@ -33,6 +34,8 @@ public final class DialogSession {
     public void setMessageId(Integer messageId) { this.messageId = messageId; }
     public Integer getPromptMessageId() { return promptMessageId; }
     public void setPromptMessageId(Integer promptMessageId) { this.promptMessageId = promptMessageId; }
+    public Integer getNavigationMessageId() { return navigationMessageId; }
+    public void setNavigationMessageId(Integer navigationMessageId) { this.navigationMessageId = navigationMessageId; }
     public Instant getUpdatedAt() { return updatedAt; }
     public void touch() { updatedAt = Instant.now(); }
 
@@ -45,5 +48,6 @@ public final class DialogSession {
         dueTime = null;
         messageId = null;
         promptMessageId = null;
+        navigationMessageId = null;
     }
 }

@@ -147,10 +147,12 @@ public class DomashkaUpdateProcessor {
         if (command.isPresent()) {
             Integer promptMessageId = session.getPromptMessageId();
             Integer dialogMessageId = session.getMessageId();
+            Integer navigationMessageId = session.getNavigationMessageId();
             boolean dialogActive = session.getState() != DialogState.IDLE;
             session.reset();
             if (group) {
                 deleteMessage(chatId, promptMessageId);
+                deleteMessage(chatId, navigationMessageId);
                 if (dialogActive) deleteMessage(chatId, dialogMessageId);
             }
             handleCommand(message, command.get());
@@ -178,14 +180,18 @@ public class DomashkaUpdateProcessor {
         }
 
         switch (command) {
-            case START -> send(chatId, startText(group), backKeyboard());
+            case START -> rememberNavigationMessage(chatId, telegramUserId, group,
+                    send(chatId, startText(group), backKeyboard()));
             case RESTART -> {
                 sessions.get(chatId, telegramUserId).reset();
                 send(chatId, "Бот перезапущен. Начнём заново.");
-                showMenu(chatId, group, telegramUserId);
+                rememberNavigationMessage(chatId, telegramUserId, group,
+                        showMenu(chatId, group, telegramUserId));
             }
-            case HELP -> send(chatId, helpText(group), backKeyboard());
-            case MENU -> showMenu(chatId, group, telegramUserId);
+            case HELP -> rememberNavigationMessage(chatId, telegramUserId, group,
+                    send(chatId, helpText(group), backKeyboard()));
+            case MENU -> rememberNavigationMessage(chatId, telegramUserId, group,
+                    showMenu(chatId, group, telegramUserId));
             case ADD -> {
                 if (group && !isGroupAdmin(chatId, telegramUserId)) {
                     send(chatId, "Добавлять домашки в группе могут только администраторы.");
@@ -501,6 +507,7 @@ public class DomashkaUpdateProcessor {
                 return;
             }
         }
+        if (group) sessions.clearNavigationMessage(chatId, messageId);
         answerCallback(callback.getId(), null);
         User user = spaceService.getOrCreateUser(userId, callback.getFrom().getUserName());
         Chat chat = group ? spaceService.getOrCreateChat(chatId, message.getChat().getTitle()) : null;
@@ -748,8 +755,13 @@ public class DomashkaUpdateProcessor {
         }
     }
 
-    private void showMenu(long chatId, boolean group, long userId) throws Exception {
-        send(chatId, mainMenuText(), menuKeyboard(group, userId));
+    private Message showMenu(long chatId, boolean group, long userId) throws Exception {
+        return send(chatId, mainMenuText(), menuKeyboard(group, userId));
+    }
+
+    private void rememberNavigationMessage(long chatId, long userId, boolean group, Message message) {
+        if (!group || message == null) return;
+        sessions.get(chatId, userId).setNavigationMessageId(message.getMessageId());
     }
 
     private String mainMenuText() {

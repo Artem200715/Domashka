@@ -4,6 +4,7 @@ import bot.Domashka.DialogState;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
@@ -26,6 +27,16 @@ public class DialogSessionStore {
                         && entry.getValue().getState() != DialogState.IDLE)
                 .map(entry -> new ActiveDialog(entry.getKey().userId(), entry.getValue()))
                 .toList();
+    }
+
+    public void clearNavigationMessage(long chatId, Integer messageId) {
+        if (messageId == null) return;
+        for (var entry : sessions.entrySet()) {
+            if (entry.getKey().chatId() == chatId
+                    && Objects.equals(entry.getValue().getNavigationMessageId(), messageId)) {
+                entry.getValue().setNavigationMessageId(null);
+            }
+        }
     }
 
     public void clear(long chatId, long userId) {
