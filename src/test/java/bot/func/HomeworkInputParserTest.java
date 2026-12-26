@@ -95,7 +95,7 @@ class HomeworkInputParserTest {
         assertEquals(LocalTime.of(8, 15), parseTime("26-12-2099 8-15"));
 
         HomeworkInputParser.QuickAdd result = HomeworkInputParser.parseQuickAdd(
-                "/add русский язык\nдомашкаааа\n26-12 18:00", MSK).orElseThrow();
+                "/add русский язык\nдомашкаааа\n26-12-2099 18:00", MSK).orElseThrow();
         assertEquals(26, result.dueDate().getDayOfMonth());
         assertEquals(12, result.dueDate().getMonthValue());
         assertEquals(LocalTime.of(18, 0), result.dueTime());

@@ -13,6 +13,8 @@ public enum CallbackAction {
     SET_DUE_TOMORROW(PayloadType.NONE),
     NO_DUE(PayloadType.NONE),
     EDIT_PENDING(PayloadType.NONE),
+    EDIT_PENDING_DEADLINE(PayloadType.NONE),
+    EDIT_PENDING_SUBJECT(PayloadType.NONE),
     CANCEL_PENDING(PayloadType.NONE),
     TODAY(PayloadType.NONE),
     TOMORROW(PayloadType.NONE),
