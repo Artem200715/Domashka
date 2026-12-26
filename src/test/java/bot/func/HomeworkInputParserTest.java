@@ -8,6 +8,7 @@ import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -20,7 +21,7 @@ class HomeworkInputParserTest {
     void parsesQuickAddFromExample() {
         LocalDate today = LocalDate.now(MSK);
         LocalDate expected = LocalDate.of(today.getYear(), 12, 26);
-        if (!expected.isAfter(today)) expected = expected.plusYears(1);
+        if (expected.isBefore(today)) expected = expected.plusYears(1);
 
         HomeworkInputParser.QuickAdd result =
                 HomeworkInputParser.parseQuickAdd("/add русский язык\nдомашкаааа\n26-12", MSK).orElseThrow();
@@ -29,7 +30,7 @@ class HomeworkInputParserTest {
         assertEquals("домашкаааа", result.description());
         assertEquals(expected, result.dueDate());
         assertNull(result.dueTime());
-        assertTrue(result.dueDate().isAfter(today));
+        assertFalse(result.dueDate().isBefore(today));
     }
 
     @Test
@@ -91,7 +92,7 @@ class HomeworkInputParserTest {
         assertEquals(LocalTime.of(7, 30), parseTime("завтра к 7.30"));
         assertEquals(LocalTime.of(14, 0), parseTime("завтра, 14:00"));
         assertEquals(LocalTime.of(16, 45), parseTime("25.12.2099 16:45"));
-        assertEquals(LocalTime.of(8, 15), parseTime("26-12 8-15"));
+        assertEquals(LocalTime.of(8, 15), parseTime("26-12-2099 8-15"));
 
         HomeworkInputParser.QuickAdd result = HomeworkInputParser.parseQuickAdd(
                 "/add русский язык\nдомашкаааа\n26-12 18:00", MSK).orElseThrow();

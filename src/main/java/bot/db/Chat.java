@@ -32,6 +32,9 @@ public class Chat {
     @Column(name = "notifications_enabled", nullable = false)
     private boolean notificationsEnabled = true;
 
+    @Column(name = "notifications_enabled_before_admin_mute")
+    private Boolean notificationsEnabledBeforeAdminMute;
+
     @Column(name = "notification_time", nullable = false, columnDefinition = "time default '16:00:00'")
     private LocalTime notificationTime = LocalTime.of(16, 0);
 
@@ -86,6 +89,14 @@ public class Chat {
 
     public void setNotificationsEnabled(boolean notificationsEnabled) {
         this.notificationsEnabled = notificationsEnabled;
+    }
+
+    public Boolean getNotificationsEnabledBeforeAdminMute() {
+        return notificationsEnabledBeforeAdminMute;
+    }
+
+    public void setNotificationsEnabledBeforeAdminMute(Boolean notificationsEnabledBeforeAdminMute) {
+        this.notificationsEnabledBeforeAdminMute = notificationsEnabledBeforeAdminMute;
     }
 
     public LocalTime getNotificationTime() {

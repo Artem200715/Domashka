@@ -3,6 +3,7 @@ package bot.func;
 import java.time.DayOfWeek;
 import java.time.DateTimeException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
@@ -68,7 +69,7 @@ public final class HomeworkInputParser {
     }
 
     public static Parsed parse(String raw, ZoneId zone) {
-        if (raw == null || raw.isBlank()) throw new IllegalArgumentException("Введите описание задания и срок последней строкой.");
+        if (raw == null || raw.isBlank()) throw new IllegalArgumentException("Введите описание домашки и срок последней строкой.");
         String normalized = raw.replace("\r\n", "\n").replace('\r', '\n');
         int lastBreak = normalized.lastIndexOf('\n');
         String lastLine = (lastBreak < 0 ? normalized : normalized.substring(lastBreak + 1)).strip();
@@ -76,16 +77,17 @@ public final class HomeworkInputParser {
         if (lastBreak < 0) {
             throw new IllegalArgumentException("Добавьте срок отдельной последней строкой (например: завтра, 20.12 или без срока).");
         }
-        if (description.isBlank()) throw new IllegalArgumentException("Описание задания не должно быть пустым.");
-        LocalDate today = LocalDate.now(zone);
-        Deadline deadline = parseDeadline(lastLine, today);
+        if (description.isBlank()) throw new IllegalArgumentException("Описание домашки не должно быть пустым.");
+        Deadline deadline = parseDeadline(lastLine, LocalDateTime.now(zone));
         return new Parsed(description, deadline.dueDate(), deadline.dueTime());
     }
 
-    private static Deadline parseDeadline(String value, LocalDate today) {
+    private static Deadline parseDeadline(String value, LocalDateTime now) {
+        LocalDate today = now.toLocalDate();
         String s = value.toLowerCase(Locale.ROOT).strip();
+        Deadline deadline;
         try {
-            return new Deadline(parseDate(s, today), null);
+            deadline = new Deadline(parseDate(s, today), null);
         } catch (IllegalArgumentException withoutTime) {
             Matcher matcher = TIME_WITH_MINUTES.matcher(s);
             if (!matcher.matches() && !(matcher = TIME_HOURS_ONLY.matcher(s)).matches()) {
@@ -107,7 +109,17 @@ public final class HomeworkInputParser {
             if (dueDate == null) {
                 throw new IllegalArgumentException("Время можно указать только вместе с датой, а не с «без срока».");
             }
-            return new Deadline(dueDate, dueTime);
+            deadline = new Deadline(dueDate, dueTime);
+        }
+        validateNotPast(deadline, now);
+        return deadline;
+    }
+
+    private static void validateNotPast(Deadline deadline, LocalDateTime now) {
+        if (deadline.dueDate() == null) return;
+        LocalTime dueTime = deadline.dueTime() == null ? LocalTime.MAX : deadline.dueTime();
+        if (LocalDateTime.of(deadline.dueDate(), dueTime).isBefore(now)) {
+            throw new IllegalArgumentException("Срок должен быть не раньше текущего времени.");
         }
     }
 
@@ -119,12 +131,13 @@ public final class HomeworkInputParser {
         if (raw == null || raw.isBlank()) {
             throw new IllegalArgumentException("Введите срок сдачи или нажмите «Пропустить».");
         }
-        return parseDeadline(raw.strip(), LocalDate.now(zone));
+        return parseDeadline(raw.strip(), LocalDateTime.now(zone));
     }
 
     private static LocalDate parseDate(String value, LocalDate today) {
         String s = value.toLowerCase(Locale.ROOT).strip();
         if (s.equals("без срока") || s.equals("без даты") || s.equals("нет срока")) return null;
+        if (s.equals("сегодня")) return today;
         if (s.equals("завтра")) return today.plusDays(1);
         if (s.equals("послезавтра") || s.equals("после завтра")) return today.plusDays(2);
         DayOfWeek day = DAYS.get(s);
@@ -140,8 +153,7 @@ public final class HomeworkInputParser {
             int year = yearPart == null ? today.getYear() : Integer.parseInt(yearPart);
             if (yearPart != null && yearPart.length() == 2) year += 2000;
             LocalDate parsed = LocalDate.of(year, month, d);
-            if (yearPart == null && !parsed.isAfter(today)) parsed = parsed.plusYears(1);
-            if (!parsed.isAfter(today)) throw new IllegalArgumentException("Срок должен быть не раньше завтрашнего дня.");
+            if (yearPart == null && parsed.isBefore(today)) parsed = parsed.plusYears(1);
             return parsed;
         } catch (java.time.DateTimeException | NumberFormatException invalid) {
             throw invalidDate();
@@ -149,7 +161,7 @@ public final class HomeworkInputParser {
     }
 
     private static IllegalArgumentException invalidDate() {
-        return new IllegalArgumentException("Не распознал срок. Используйте «завтра», «послезавтра», день недели, 20.12, 20.12.2027 или «без срока»; время можно добавить после даты: 18:00, 18.00, 18-00 или 18.");
+        return new IllegalArgumentException("Не распознал срок. Используйте «сегодня», «завтра», «послезавтра», день недели, 20.12, 20.12.2027 или «без срока»; время можно добавить после даты: 18:00, 18.00, 18-00 или 18.");
     }
 
     private static IllegalArgumentException invalidTime() {

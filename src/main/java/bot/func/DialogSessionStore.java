@@ -1,7 +1,9 @@
 package bot.func;
 
+import bot.Domashka.DialogState;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
@@ -9,10 +11,21 @@ import java.util.concurrent.ConcurrentMap;
 @Component
 public class DialogSessionStore {
     private record Key(Long chatId, Long userId) { }
+    public record ActiveDialog(long userId, DialogSession session) { }
     private final ConcurrentMap<Key, DialogSession> sessions = new ConcurrentHashMap<>();
 
     public DialogSession get(long chatId, long userId) {
-        return sessions.computeIfAbsent(new Key(chatId, userId), ignored -> new DialogSession());
+        DialogSession session = sessions.computeIfAbsent(new Key(chatId, userId), ignored -> new DialogSession());
+        session.touch();
+        return session;
+    }
+
+    public List<ActiveDialog> findActiveGroup(long chatId) {
+        return sessions.entrySet().stream()
+                .filter(entry -> entry.getKey().chatId() == chatId
+                        && entry.getValue().getState() != DialogState.IDLE)
+                .map(entry -> new ActiveDialog(entry.getKey().userId(), entry.getValue()))
+                .toList();
     }
 
     public void clear(long chatId, long userId) {

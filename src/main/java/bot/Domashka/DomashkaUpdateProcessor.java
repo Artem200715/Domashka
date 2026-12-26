@@ -5,6 +5,7 @@ import bot.db.Homework;
 import bot.db.HomeworkCompletion;
 import bot.db.Subject;
 import bot.db.User;
+import bot.func.AdminService;
 import bot.func.DialogSession;
 import bot.func.DialogSessionStore;
 import bot.func.HomeworkInputParser;
@@ -13,6 +14,7 @@ import bot.func.NotificationService;
 import bot.func.NotificationTimeParser;
 import bot.func.SpaceService;
 import bot.func.SubjectService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
 import org.telegram.telegrambots.meta.api.methods.ParseMode;
@@ -30,6 +32,8 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKe
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
@@ -41,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -55,6 +60,7 @@ public class DomashkaUpdateProcessor {
     private static final int SUBJECTS_FIRST_PAGE = 7;
     private static final int SUBJECTS_NEXT_PAGE = 6;
     private static final int COMPLETED_SUBJECTS_PAGE_SIZE = 6;
+    private static final Duration GROUP_DIALOG_TTL = Duration.ofMinutes(1);
     private static final List<TimeZoneOption> TIME_ZONE_OPTIONS = List.of(
             new TimeZoneOption(-1, "Europe/Kaliningrad"),
             new TimeZoneOption(0, "Europe/Moscow"),
@@ -77,6 +83,7 @@ public class DomashkaUpdateProcessor {
     private record ListContextKey(long chatId, long userId) { }
     private record NumberedHomeworkList(HomeworkListView view, LocalDate date, Long subjectId,
                                         int messageId, List<Long> homeworkIds) { }
+    private record SendAllResult(int users, int chats, int errors) { }
 
     private enum HomeworkListView {
         TODAY, TOMORROW, WEEK, ALL, SUBJECT, COMPLETED_SUBJECT, ALL_COMPLETED
@@ -88,16 +95,22 @@ public class DomashkaUpdateProcessor {
     private final HomeworkService homeworkService;
     private final NotificationService notificationService;
     private final DialogSessionStore sessions;
+    private final AdminService adminService;
+    private final long adminChatId;
 
     public DomashkaUpdateProcessor(TelegramClient telegramClient, SpaceService spaceService,
                                    SubjectService subjectService, HomeworkService homeworkService,
-                                   NotificationService notificationService, DialogSessionStore sessions) {
+                                   NotificationService notificationService, DialogSessionStore sessions,
+                                   AdminService adminService,
+                                   @Value("${bot.admin.chat-id:1635399717}") long adminChatId) {
         this.telegramClient = telegramClient;
         this.spaceService = spaceService;
         this.subjectService = subjectService;
         this.homeworkService = homeworkService;
         this.notificationService = notificationService;
         this.sessions = sessions;
+        this.adminService = adminService;
+        this.adminChatId = adminChatId;
     }
 
     public void process(Update update) {
@@ -129,27 +142,27 @@ public class DomashkaUpdateProcessor {
 
         DialogSession session = sessions.get(chatId, userId);
         Optional<BotCommand> command = BotCommand.from(text);
-        if (group && !isRelevantGroupMessage(message)
-                && !(command.isEmpty() && session.getState() == DialogState.IDLE
-                && numberedLists.containsKey(new ListContextKey(chatId, userId))
-                && looksLikeHomeworkNumbers(text))) {
-            return;
-        }
+        if (group && session.getState() == DialogState.IDLE && !isRelevantGroupMessage(message)) return;
+        if (group) expireGroupDialogs(chatId);
         if (command.isPresent()) {
             Integer promptMessageId = session.getPromptMessageId();
+            Integer dialogMessageId = session.getMessageId();
+            boolean dialogActive = session.getState() != DialogState.IDLE;
             session.reset();
-            if (group) deleteMessage(chatId, promptMessageId);
+            if (group) {
+                deleteMessage(chatId, promptMessageId);
+                if (dialogActive) deleteMessage(chatId, dialogMessageId);
+            }
             handleCommand(message, command.get());
             return;
         }
         if (session.getState() == DialogState.IDLE) {
-            if (tryHandleHomeworkNumbers(message, group)) return;
+            if (!group && tryHandleHomeworkNumbers(message, false)) return;
             if (group && message.getEntities() != null && message.getEntities().stream().anyMatch(e -> "mention".equals(e.getType()))) {
                 send(chatId, "Я на связи. Используйте /help, чтобы посмотреть команды.");
             }
             return;
         }
-        if (group && !isReplyToBot(message)) return;
         handleDialogMessage(message, session, group);
     }
 
@@ -169,13 +182,13 @@ public class DomashkaUpdateProcessor {
             case RESTART -> {
                 sessions.get(chatId, telegramUserId).reset();
                 send(chatId, "Бот перезапущен. Начнём заново.");
-                showMenu(chatId);
+                showMenu(chatId, group, telegramUserId);
             }
-            case HELP -> send(chatId, helpText(), backKeyboard());
-            case MENU -> showMenu(chatId);
+            case HELP -> send(chatId, helpText(group), backKeyboard());
+            case MENU -> showMenu(chatId, group, telegramUserId);
             case ADD -> {
                 if (group && !isGroupAdmin(chatId, telegramUserId)) {
-                    send(chatId, "Добавлять задания в группе могут только администраторы.");
+                    send(chatId, "Добавлять домашки в группе могут только администраторы.");
                     return;
                 }
                 DialogSession session = sessions.get(chatId, telegramUserId);
@@ -196,8 +209,8 @@ public class DomashkaUpdateProcessor {
                 session.setState(DialogState.ADD_WAIT_HOMEWORK_TEXT);
                 startDescriptionPrompt(chatId, session, group, null);
             }
-            case TODAY -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)), "Задания на сегодня", null, HomeworkListView.TODAY);
-            case TOMORROW -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)).plusDays(1), "Задания на завтра", null, HomeworkListView.TOMORROW);
+            case TODAY -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)), "Домашки на сегодня", null, HomeworkListView.TODAY);
+            case TOMORROW -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)).plusDays(1), "Домашки на завтра", null, HomeworkListView.TOMORROW);
             case WEEK -> showWeek(chatId, user, chat, null);
             case DOM -> showAll(chatId, user, chat, null);
             case SUBJECTS -> showSubjects(chatId, user, chat, null);
@@ -211,7 +224,7 @@ public class DomashkaUpdateProcessor {
         if (group && !isGroupAdmin(chatId, userId)
                 && session.getState() == DialogState.ADD_WAIT_SUBJECT_NAME) {
             session.reset();
-            send(chatId, "Добавлять задания в группе могут только администраторы.");
+            send(chatId, "Добавлять домашки в группе могут только администраторы.");
             return;
         }
         switch (session.getState()) {
@@ -231,8 +244,12 @@ public class DomashkaUpdateProcessor {
                 } catch (IllegalArgumentException invalidName) {
                     Integer failedPromptId = session.getMessageId();
                     if (failedPromptId != null) {
-                        edit(chatId, failedPromptId, "Предыдущий запрос названия устарел.",
-                                backToSubjectsKeyboard(CallbackAction.ADD));
+                        if (group) {
+                            deleteMessage(chatId, failedPromptId);
+                        } else {
+                            edit(chatId, failedPromptId, "Предыдущий запрос названия устарел.",
+                                    backToSubjectsKeyboard(CallbackAction.ADD));
+                        }
                     }
                     String retry = escapeHtml(invalidName.getMessage()) + "\nВведите название ещё раз.";
                     Message retryMessage = group ? ask(chatId, retry)
@@ -243,7 +260,12 @@ public class DomashkaUpdateProcessor {
                 session.setSubjectId(subject.getId());
                 session.setSubjectName(subject.getName());
                 session.setState(DialogState.ADD_WAIT_DEADLINE);
-                requestDeadline(chatId, session, group, session.getMessageId(),
+                Integer promptMessageId = session.getMessageId();
+                if (group) {
+                    deleteMessage(chatId, promptMessageId);
+                    session.setMessageId(null);
+                }
+                requestDeadline(chatId, session, group, group ? null : promptMessageId,
                         existed ? "Такой предмет уже есть." : null);
             }
             case ADD_WAIT_HOMEWORK_TEXT -> {
@@ -255,7 +277,13 @@ public class DomashkaUpdateProcessor {
                 session.setDueDate(null);
                 session.setDueTime(null);
                 session.setState(DialogState.ADD_WAIT_SUBJECT);
-                showSubjectPicker(chatId, user, chat, session.getMessageId(), 1, true);
+                if (group) {
+                    deleteMessage(chatId, session.getMessageId());
+                    session.setMessageId(null);
+                    showSubjectPicker(chatId, user, chat, null, 1, true);
+                } else {
+                    showSubjectPicker(chatId, user, chat, session.getMessageId(), 1, true);
+                }
             }
             case ADD_WAIT_DEADLINE -> {
                 HomeworkInputParser.Deadline deadline;
@@ -263,31 +291,44 @@ public class DomashkaUpdateProcessor {
                     deadline = HomeworkInputParser.parseDeadline(message.getText(), currentZone(message));
                 } catch (IllegalArgumentException invalidDeadline) {
                     Integer failedPromptId = session.getMessageId();
-                    if (failedPromptId != null) {
-                        edit(chatId, failedPromptId, "Эх", backKeyboard());
-                    }
                     String retry = escapeHtml(invalidDeadline.getMessage()) + "\nВведите срок ещё раз или нажмите «Пропустить».";
                     if (group) retry = "Ответьте на это сообщение. " + retry;
-                    Message retryMessage = send(chatId, retry, deadlineKeyboard());
-                    if (retryMessage != null) session.setMessageId(retryMessage.getMessageId());
+                    if (failedPromptId != null) {
+                        Integer delivered = edit(chatId, failedPromptId, retry, deadlineKeyboard());
+                        if (delivered != null) session.setMessageId(delivered);
+                    } else {
+                        Message retryMessage = send(chatId, retry, deadlineKeyboard());
+                        if (retryMessage != null) session.setMessageId(retryMessage.getMessageId());
+                    }
                     return;
                 }
                 session.setDueDate(deadline.dueDate());
                 session.setDueTime(deadline.dueTime());
                 session.setState(DialogState.ADD_WAIT_CONFIRM);
                 Integer editMessageId = session.getMessageId();
-                if (editMessageId != null) {
-                    edit(chatId, editMessageId, addConfirmationText(session), addConfirmationKeyboard());
+                if (group) {
+                    deleteMessage(chatId, editMessageId);
+                    session.setMessageId(null);
+                    showAddConfirmation(chatId, session);
+                } else if (editMessageId != null) {
+                    Integer delivered = edit(chatId, editMessageId, addConfirmationText(session),
+                            addConfirmationKeyboard());
+                    if (delivered != null) session.setMessageId(delivered);
                 } else {
                     showAddConfirmation(chatId, session);
                 }
             }
             case ADD_WAIT_DESCRIPTION -> {
+                Integer promptMessageId = session.getPromptMessageId();
                 session.setDescription(message.getText().strip());
                 session.setState(DialogState.ADD_WAIT_CONFIRM);
+                session.setPromptMessageId(null);
+                if (group) deleteMessage(chatId, promptMessageId);
                 Integer editMessageId = session.getMessageId();
                 if (editMessageId != null) {
-                    edit(chatId, editMessageId, addConfirmationText(session), addConfirmationKeyboard());
+                    Integer delivered = edit(chatId, editMessageId, addConfirmationText(session),
+                            addConfirmationKeyboard());
+                    if (delivered != null) session.setMessageId(delivered);
                 } else {
                     showAddConfirmation(chatId, session);
                 }
@@ -308,25 +349,36 @@ public class DomashkaUpdateProcessor {
                 } catch (IllegalArgumentException invalidName) {
                     Integer failedPromptId = session.getMessageId();
                     if (failedPromptId != null) {
-                        edit(chatId, failedPromptId, "Предыдущий запрос названия устарел.",
-                                backToSubjectsKeyboard(CallbackAction.SUBJECTS));
+                        if (group) {
+                            deleteMessage(chatId, failedPromptId);
+                        } else {
+                            edit(chatId, failedPromptId, "Предыдущий запрос названия устарел.",
+                                    backToSubjectsKeyboard(CallbackAction.SUBJECTS));
+                        }
                     }
                     String retry = escapeHtml(invalidName.getMessage()) + "\nВведите название ещё раз.";
                     if (group) retry = "Ответьте на это сообщение. " + retry;
-                    Message retryMessage = send(chatId, retry, backToSubjectsKeyboard(CallbackAction.SUBJECTS));
+                    Message retryMessage = group ? ask(chatId, retry)
+                            : send(chatId, retry, backToSubjectsKeyboard(CallbackAction.SUBJECTS));
                     if (retryMessage != null) session.setMessageId(retryMessage.getMessageId());
                     return;
                 }
                 Integer editMessageId = session.getMessageId();
                 session.reset();
-                if (editMessageId != null) {
+                String notice = existed ? "Такой предмет уже есть." : null;
+                if (chat != null) {
+                    if (group) {
+                        deleteMessage(chatId, editMessageId);
+                        showGroupSubjectsList(chatId, chat, null, notice);
+                    } else {
+                        showGroupSubjectsList(chatId, chat, editMessageId, notice);
+                    }
+                } else if (editMessageId != null) {
                     List<Subject> subjects = chat == null ? subjectService.getPersonalSubjects(user) : subjectService.getGroupSubjects(chat);
                     showSubjectPicker(chatId, user, chat, editMessageId,
-                            subjectPageFor(subjects, subject.getId()), false,
-                            existed ? "Такой предмет уже есть." : null);
+                            subjectPageFor(subjects, subject.getId()), false, notice);
                 } else {
-                    showSubjectPicker(chatId, user, chat, null, 1, false,
-                            existed ? "Такой предмет уже есть." : null);
+                    showSubjectPicker(chatId, user, chat, null, 1, false, notice);
                 }
             }
             case SUBJECT_RENAME_WAIT_NAME -> {
@@ -335,18 +387,20 @@ public class DomashkaUpdateProcessor {
                 session.reset();
             }
             case SETTINGS_WAIT_NOTIFICATION_TIME -> handleNotificationTimeInput(message, session, group);
+            case ADMIN_WAIT_BROADCAST_TEXT -> handleAdminBroadcast(message, session, group);
             default -> { }
         }
     }
 
     private void showAddConfirmation(long chatId, DialogSession session) throws Exception {
-        send(chatId, addConfirmationText(session), addConfirmationKeyboard());
+        Message sent = send(chatId, addConfirmationText(session), addConfirmationKeyboard());
+        if (sent != null) session.setMessageId(sent.getMessageId());
     }
 
     private String addConfirmationText(DialogSession session) {
-        return heading("Проверьте задание") + "\n"
+        return heading("Проверьте домашку") + "\n"
                 + "<b>Предмет:</b> " + escapeHtml(session.getSubjectName()) + "\n"
-                + "<b>Описание:</b>\n" + escapeHtml(session.getDescription()) + "\n"
+                + "<b>Описание:</b>\n" + quoteTaskDescription(escapeHtml(session.getDescription())) + "\n"
                 + "<b>Срок:</b> " + escapeHtml(dueLabel(session.getDueDate(), session.getDueTime()));
     }
 
@@ -355,29 +409,18 @@ public class DomashkaUpdateProcessor {
                 new InlineKeyboardRow(button("Сохранить", CallbackAction.SAVE_PENDING)),
                 new InlineKeyboardRow(
                         button("Изменить описание", CallbackAction.EDIT_PENDING),
-                        button("Отмена", CallbackAction.CANCEL_PENDING)),
-                new InlineKeyboardRow(menuButton())));
+                        button("Отмена", CallbackAction.CANCEL_PENDING))));
     }
 
     private void startDescriptionPrompt(long chatId, DialogSession session, boolean group,
                                         Integer editMessageId) throws Exception {
-        String prompt = "Отправьте описание задания одним сообщением (можно в несколько строк).";
-        if (editMessageId != null) {
-            if (group) {
-                edit(chatId, editMessageId, "Жду описание задания.", backKeyboard());
-                Message askMessage = ask(chatId, prompt);
-                if (askMessage != null) session.setMessageId(askMessage.getMessageId());
-            } else {
-                edit(chatId, editMessageId, prompt, backKeyboard());
-                session.setMessageId(editMessageId);
-            }
-            return;
-        }
+        String prompt = "Отправьте описание домашки одним сообщением (можно в несколько строк).";
+        if (editMessageId != null) deleteMessage(chatId, editMessageId);
         if (group) {
             Message askMessage = ask(chatId, prompt);
             if (askMessage != null) session.setMessageId(askMessage.getMessageId());
         } else {
-            Message sent = send(chatId, prompt, backKeyboard());
+            Message sent = send(chatId, prompt);
             if (sent != null) session.setMessageId(sent.getMessageId());
         }
     }
@@ -388,8 +431,8 @@ public class DomashkaUpdateProcessor {
         if (notice != null) prompt = escapeHtml(notice) + "\n\n" + prompt;
         if (group) prompt = "Ответьте на это сообщение. " + prompt;
         if (editMessageId != null) {
-            edit(chatId, editMessageId, prompt, deadlineKeyboard());
-            session.setMessageId(editMessageId);
+            Integer delivered = edit(chatId, editMessageId, prompt, deadlineKeyboard());
+            session.setMessageId(delivered != null ? delivered : editMessageId);
         } else {
             Message sent = send(chatId, prompt, deadlineKeyboard());
             if (sent != null) session.setMessageId(sent.getMessageId());
@@ -426,13 +469,45 @@ public class DomashkaUpdateProcessor {
             answerCallback(callback.getId(), "Неизвестное действие");
             return;
         }
-        answerCallback(callback.getId(), null);
         MaybeInaccessibleMessage message = callback.getMessage();
         Integer messageId = message.getMessageId();
         boolean group = isGroup(message);
+        DialogSession session = sessions.get(chatId, userId);
+        if (group) {
+            expireGroupDialogs(chatId);
+            List<DialogSessionStore.ActiveDialog> activeDialogs = sessions.findActiveGroup(chatId);
+            DialogSessionStore.ActiveDialog activeMessageOwner = activeDialogs.stream()
+                    .filter(dialog -> Objects.equals(dialog.session().getMessageId(), messageId))
+                    .findFirst().orElse(null);
+            DialogSessionStore.ActiveDialog ownDialog = activeDialogs.stream()
+                    .filter(dialog -> dialog.userId() == userId)
+                    .findFirst().orElse(null);
+
+            // Чужая активная карточка принадлежит только автору черновика.
+            if (activeMessageOwner != null && activeMessageOwner.userId() != userId) {
+                answerCallback(callback.getId(), "Сейчас другой участник работает с ботом. Подождите.");
+                return;
+            }
+            // Автор черновика тоже работает только с его последним сообщением.
+            if (ownDialog != null && !Objects.equals(ownDialog.session().getMessageId(), messageId)) {
+                if (isDraftOnlyAction(data.getAction())) deleteMessage(chatId, messageId);
+                answerCallback(callback.getId(), "Эта кнопка устарела. Используйте последнее сообщение бота.");
+                return;
+            }
+            // Кнопки старого черновика без активной сессии больше ничего не запускают.
+            if (ownDialog == null && isDraftOnlyAction(data.getAction())) {
+                deleteMessage(chatId, messageId);
+                answerCallback(callback.getId(), "Это сообщение уже устарело.");
+                return;
+            }
+        }
+        answerCallback(callback.getId(), null);
         User user = spaceService.getOrCreateUser(userId, callback.getFrom().getUserName());
         Chat chat = group ? spaceService.getOrCreateChat(chatId, message.getChat().getTitle()) : null;
-        DialogSession session = sessions.get(chatId, userId);
+        if (group && isCompletionAction(data.getAction())) {
+            edit(chatId, messageId, mainMenuText(), menuKeyboard(true, userId));
+            return;
+        }
         switch (data.getAction()) {
             case TODAY, TOMORROW, WEEK, DOM, OPEN_SUBJECT, OPEN_COMPLETED_SUBJECT, ALL_COMPLETED -> { }
             default -> {
@@ -443,12 +518,14 @@ public class DomashkaUpdateProcessor {
 
         switch (data.getAction()) {
             case MENU -> {
+                Integer promptMessageId = session.getPromptMessageId();
                 session.reset();
+                if (group) deleteMessage(chatId, promptMessageId);
                 forgetCardView(chatId, messageId);
-                edit(chatId, messageId, mainMenuText(), menuKeyboard());
+                edit(chatId, messageId, mainMenuText(), menuKeyboard(group, userId));
             }
             case ADD -> {
-                if (group && !isGroupAdmin(chatId, userId)) { send(chatId, "Добавлять задания могут только администраторы."); return; }
+                if (group && !isGroupAdmin(chatId, userId)) { send(chatId, "Добавлять домашки могут только администраторы."); return; }
                 session.reset();
                 session.setState(DialogState.ADD_WAIT_HOMEWORK_TEXT);
                 startDescriptionPrompt(chatId, session, group, messageId);
@@ -460,7 +537,7 @@ public class DomashkaUpdateProcessor {
                 }
                 if (group && !isGroupAdmin(chatId, userId)) {
                     session.reset();
-                    send(chatId, "Добавлять задания могут только администраторы.");
+                    send(chatId, "Добавлять домашки могут только администраторы.");
                     return;
                 }
                 Subject subject = group ? subjectService.findOrCreateGroup(chat, session.getSubjectName())
@@ -475,12 +552,18 @@ public class DomashkaUpdateProcessor {
                             session.getDueDate(), session.getDueTime(), ZoneId.of(group ? chat.getTimezone() : user.getTimezone()),
                             notifications, notificationTime, reminderDays);
                 } catch (IllegalArgumentException duplicate) {
+                    Integer promptMessageId = session.getPromptMessageId();
                     session.reset();
+                    if (group) deleteMessage(chatId, promptMessageId);
                     edit(chatId, messageId, escapeHtml(duplicate.getMessage()), backKeyboard());
                     return;
                 }
+                Integer promptMessageId = session.getPromptMessageId();
                 session.reset();
-                edit(chatId, messageId, mainMenuText(), menuKeyboard());
+                if (group) deleteMessage(chatId, promptMessageId);
+                edit(chatId, messageId,
+                        heading("✅ Домашка успешно сохранена.") + "\n\n" + mainMenuText(),
+                        menuKeyboard(group, userId));
             }
             case EDIT_PENDING -> {
                 if (session.getState() != DialogState.ADD_WAIT_CONFIRM) {
@@ -489,25 +572,29 @@ public class DomashkaUpdateProcessor {
                 }
                 session.setState(DialogState.ADD_WAIT_DESCRIPTION);
                 session.setMessageId(messageId);
-                String prompt = "Отправьте новое описание задания одним сообщением.";
+                String prompt = "Отправьте новое описание домашки одним сообщением.";
                 String text = heading("Изменение описания") + "\n"
                         + "<b>Предмет:</b> " + escapeHtml(session.getSubjectName()) + "\n"
-                        + "<b>Текущее описание:</b>\n" + escapeHtml(session.getDescription()) + "\n"
+                        + "<b>Текущее описание:</b>\n" + quoteTaskDescription(escapeHtml(session.getDescription())) + "\n"
                         + "<b>Срок:</b> " + escapeHtml(dueLabel(session.getDueDate(), session.getDueTime()))
                         + "\n\n" + prompt;
                 if (group) {
-                    edit(chatId, messageId, text + " (ответом на сообщение ниже).", backKeyboard());
-                    ask(chatId, prompt);
+                    Integer delivered = edit(chatId, messageId, text + " (ответом на сообщение ниже).", backKeyboard());
+                    if (delivered != null) session.setMessageId(delivered);
+                    Message askMessage = ask(chatId, prompt);
+                    if (askMessage != null) session.setPromptMessageId(askMessage.getMessageId());
                 } else {
                     edit(chatId, messageId, text, backKeyboard());
                 }
             }
             case CANCEL_PENDING -> {
+                Integer promptMessageId = session.getPromptMessageId();
                 session.reset();
-                edit(chatId, messageId, mainMenuText(), menuKeyboard());
+                if (group) deleteMessage(chatId, promptMessageId);
+                edit(chatId, messageId, mainMenuText(), menuKeyboard(group, userId));
             }
-            case TODAY -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)), "Задания на сегодня", messageId, HomeworkListView.TODAY);
-            case TOMORROW -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)).plusDays(1), "Задания на завтра", messageId, HomeworkListView.TOMORROW);
+            case TODAY -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)), "Домашки на сегодня", messageId, HomeworkListView.TODAY);
+            case TOMORROW -> showTasks(chatId, user, chat, LocalDate.now(zone(user, chat)).plusDays(1), "Домашки на завтра", messageId, HomeworkListView.TOMORROW);
             case WEEK -> showWeek(chatId, user, chat, messageId);
             case DOM -> showAll(chatId, user, chat, messageId);
             case COMPLETED -> {
@@ -527,15 +614,21 @@ public class DomashkaUpdateProcessor {
             case ALL_COMPLETED -> showAllCompleted(chatId, user, chat, messageId);
             case SELECT_SUBJECT -> {
                 if (group && !isGroupAdmin(chatId, userId)) {
-                    send(chatId, "Добавлять задания могут только администраторы.");
+                    send(chatId, "Добавлять домашки могут только администраторы.");
                     return;
                 }
                 selectSubjectForAdd(chatId, messageId, user, chat, data.longPayload());
             }
-            case OPEN_SUBJECT -> showSubject(chatId, user, chat, data.longPayload(), messageId);
+            case OPEN_SUBJECT -> {
+                if (group) showGroupSubjectsList(chatId, chat, messageId, null);
+                else showSubject(chatId, user, chat, data.longPayload(), messageId);
+            }
             case OPEN_COMPLETED_SUBJECT -> showCompletedSubject(chatId, user, chat, data.longPayload(), messageId);
             case SUBJECTS_PAGE -> showSubjectPicker(chatId, user, chat, messageId, data.longPayload(), true);
-            case SUBJECTS_LIST_PAGE -> showSubjectPicker(chatId, user, chat, messageId, data.longPayload(), false);
+            case SUBJECTS_LIST_PAGE -> {
+                if (group) showGroupSubjectsList(chatId, chat, messageId, null);
+                else showSubjectPicker(chatId, user, chat, messageId, data.longPayload(), false);
+            }
             case COMPLETED_SUBJECTS_PAGE -> showCompletedSubjects(chatId, user, chat, messageId, data.longPayload());
             case TOGGLE_DONE -> toggleDone(chatId, messageId, user, chat, data.longPayload());
             case RENAME_SUBJECT, DELETE_SUBJECT ->
@@ -550,8 +643,7 @@ public class DomashkaUpdateProcessor {
                 session.setState(DialogState.ADD_WAIT_SUBJECT_NAME);
                 String prompt = "Введите название нового предмета одним сообщением.";
                 if (group) {
-                    edit(chatId, messageId, "Добавление предмета. " + prompt + " Ответьте на сообщение ниже.",
-                            backToSubjectsKeyboard(CallbackAction.ADD));
+                    deleteMessage(chatId, messageId);
                     Message askMessage = ask(chatId, prompt);
                     if (askMessage != null) session.setMessageId(askMessage.getMessageId());
                 } else {
@@ -566,9 +658,9 @@ public class DomashkaUpdateProcessor {
                 session.setMessageId(messageId);
                 String prompt = "Введите название нового предмета одним сообщением. После добавления вернусь к списку предметов.";
                 if (group) {
-                    edit(chatId, messageId, "Добавление предмета. " + prompt + " Ответьте на сообщение ниже.",
-                            backToSubjectsKeyboard(CallbackAction.SUBJECTS));
-                    ask(chatId, prompt);
+                    deleteMessage(chatId, messageId);
+                    Message askMessage = ask(chatId, prompt);
+                    if (askMessage != null) session.setMessageId(askMessage.getMessageId());
                 } else {
                     edit(chatId, messageId, prompt, backToSubjectsKeyboard(CallbackAction.SUBJECTS));
                 }
@@ -582,7 +674,9 @@ public class DomashkaUpdateProcessor {
                 session.setDueTime(null);
                 session.setState(DialogState.ADD_WAIT_CONFIRM);
                 session.setMessageId(messageId);
-                edit(chatId, messageId, addConfirmationText(session), addConfirmationKeyboard());
+                Integer delivered = edit(chatId, messageId, addConfirmationText(session),
+                        addConfirmationKeyboard());
+                if (delivered != null) session.setMessageId(delivered);
             }
             case TOGGLE_NOTIFICATIONS -> {
                 session.reset();
@@ -614,35 +708,78 @@ public class DomashkaUpdateProcessor {
                 session.reset();
                 toggleAllReminderDays(chatId, messageId, userId, user, chat);
             }
+            case ADMIN_PANEL -> {
+                if (group || !isAdmin(userId)) return;
+                session.reset();
+                showAdminPanel(chatId, messageId, null);
+            }
+            case ADMIN_BROADCAST -> {
+                if (group || !isAdmin(userId)) return;
+                session.reset();
+                session.setState(DialogState.ADMIN_WAIT_BROADCAST_TEXT);
+                session.setMessageId(messageId);
+                edit(chatId, messageId,
+                        heading("📢 Рассылка") + "\n\nВведите текст сообщения одним сообщением. Оно уйдёт всем пользователям и группам.",
+                        adminBackKeyboard());
+            }
+            case ADMIN_DISABLE_NOTIFICATIONS -> {
+                if (group || !isAdmin(userId)) return;
+                session.reset();
+                if (adminService.areNotificationsMutedByAdmin()) {
+                    adminService.unmuteNotificationsForEveryone();
+                    showAdminPanel(chatId, messageId,
+                            "Уведомления включены. Каждому возвращено его прежнее состояние.");
+                } else {
+                    adminService.muteNotificationsForEveryone(adminChatId);
+                    showAdminPanel(chatId, messageId,
+                            "Уведомления отключены. После включения прежние настройки восстановятся.");
+                }
+            }
+            case ADMIN_SEND_ALL_HOMEWORKS -> {
+                if (group || !isAdmin(userId)) return;
+                session.reset();
+                SendAllResult result = sendAllHomeworksToEveryone(user);
+                showAdminPanel(chatId, messageId,
+                        "Домашки разосланы. Пользователей: " + result.users()
+                                + ", групп: " + result.chats() + ", ошибок: " + result.errors() + ".");
+            }
             case SET_DUE_TODAY, SET_DUE_TOMORROW ->
                     edit(chatId, messageId, "Эта настройка пока не подключена.", backKeyboard());
         }
     }
 
-    private void showMenu(long chatId) throws Exception {
-        send(chatId, mainMenuText(), menuKeyboard());
+    private void showMenu(long chatId, boolean group, long userId) throws Exception {
+        send(chatId, mainMenuText(), menuKeyboard(group, userId));
     }
 
     private String mainMenuText() {
         return heading("🗂 Главное меню")
                 + "\n\n<b>Добавить домашку одним сообщением:</b>\n"
-                + "\n/add [предмет]\n[описание]\n[дата] [время]\n\n"
+                + "\n/add [предмет]\n[описание]\n[дата] [время] (время опционально)\n\n"
                 + "Выберите нужный раздел кнопкой ниже.";
     }
 
-    private InlineKeyboardMarkup menuKeyboard() {
-        return new InlineKeyboardMarkup(List.of(
-                new InlineKeyboardRow(button("Добавить задание", CallbackAction.ADD)),
-                new InlineKeyboardRow(
-                        button("Сегодня", CallbackAction.TODAY),
-                        button("Завтра", CallbackAction.TOMORROW),
-                        button("Неделя", CallbackAction.WEEK)),
-                new InlineKeyboardRow(
-                        button("Все задания", CallbackAction.DOM),
-                        button("Выполненные", CallbackAction.COMPLETED)),
-                new InlineKeyboardRow(
-                        button("Предметы", CallbackAction.SUBJECTS),
-                        button("Настройки", CallbackAction.SETTINGS))));
+    private InlineKeyboardMarkup menuKeyboard(boolean group, long userId) {
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+        rows.add(new InlineKeyboardRow(button("Добавить домашку", CallbackAction.ADD)));
+        rows.add(new InlineKeyboardRow(
+                button("Сегодня", CallbackAction.TODAY),
+                button("Завтра", CallbackAction.TOMORROW),
+                button("Неделя", CallbackAction.WEEK)));
+        if (group) {
+            rows.add(new InlineKeyboardRow(button("Все домашки", CallbackAction.DOM)));
+        } else {
+            rows.add(new InlineKeyboardRow(
+                    button("Все домашки", CallbackAction.DOM),
+                    button("Выполненные", CallbackAction.COMPLETED)));
+        }
+        rows.add(new InlineKeyboardRow(
+                button("Предметы", CallbackAction.SUBJECTS),
+                button("Настройки", CallbackAction.SETTINGS)));
+        if (!group && isAdmin(userId)) {
+            rows.add(new InlineKeyboardRow(button("🛠 Админ-панель", CallbackAction.ADMIN_PANEL)));
+        }
+        return new InlineKeyboardMarkup(rows);
     }
 
     private InlineKeyboardButton menuButton() {
@@ -668,19 +805,20 @@ public class DomashkaUpdateProcessor {
         String header = heading("📌 " + title);
         if (tasks.isEmpty()) {
             clearNumberedList(chatId, user.getTelegramId());
-            deliverListMessage(chatId, editMessageId, header + "\nЗаданий нет.");
+            deliverListMessage(chatId, editMessageId, header + "\nДомашек нет.");
             return;
         }
         StringBuilder text = new StringBuilder(header);
         List<Long> homeworkIds = new ArrayList<>();
-        int number = 1;
-        for (Homework task : tasks) {
-            appendNumberedTask(text, number++, task, user, chat, true, false, true);
-            homeworkIds.add(task.getId());
-        }
-        appendCompletionHint(text);
+        appendSubjectGroupedTasks(text, 1, tasks, user, chat, false, homeworkIds);
+        if (chat == null) appendCompletionHint(text);
         Integer deliveredMessageId = deliverListMessage(chatId, editMessageId, text.toString());
-        rememberNumberedList(chatId, user.getTelegramId(), view, date, null, deliveredMessageId, homeworkIds);
+        if (chat == null) {
+            rememberNumberedList(chatId, user.getTelegramId(), view, date, null, deliveredMessageId, homeworkIds);
+        } else {
+            clearNumberedList(chatId, user.getTelegramId());
+            clearNumberedListsForMessage(chatId, deliveredMessageId);
+        }
     }
 
     private void showWeek(long chatId, User user, Chat chat, Integer editMessageId) throws Exception {
@@ -696,10 +834,10 @@ public class DomashkaUpdateProcessor {
             days.add(tasks);
             any |= !tasks.isEmpty();
         }
-        String header = heading("🗓 Задания на ближайшие 7 дней");
+        String header = heading("🗓 Домашки на ближайшие 7 дней");
         if (!any) {
             clearNumberedList(chatId, user.getTelegramId());
-            deliverListMessage(chatId, editMessageId, header + "\nЗаданий нет.");
+            deliverListMessage(chatId, editMessageId, header + "\nДомашек нет.");
             return;
         }
         StringBuilder text = new StringBuilder(header);
@@ -708,16 +846,18 @@ public class DomashkaUpdateProcessor {
         for (int i = 0; i < days.size(); i++) {
             if (!days.get(i).isEmpty()) {
                 text.append("\n\n").append(heading("📅 " + today.plusDays(i).format(DATE_FORMAT) + ":"));
-                for (Homework task : days.get(i)) {
-                    appendNumberedTask(text, number++, task, user, chat, true, false, true);
-                    homeworkIds.add(task.getId());
-                }
+                number = appendSubjectGroupedTasks(text, number, days.get(i), user, chat, false, homeworkIds);
             }
         }
-        appendCompletionHint(text);
+        if (chat == null) appendCompletionHint(text);
         Integer deliveredMessageId = deliverListMessage(chatId, editMessageId, text.toString());
-        rememberNumberedList(chatId, user.getTelegramId(), HomeworkListView.WEEK, today, null,
-                deliveredMessageId, homeworkIds);
+        if (chat == null) {
+            rememberNumberedList(chatId, user.getTelegramId(), HomeworkListView.WEEK, today, null,
+                    deliveredMessageId, homeworkIds);
+        } else {
+            clearNumberedList(chatId, user.getTelegramId());
+            clearNumberedListsForMessage(chatId, deliveredMessageId);
+        }
     }
 
     private void showAll(long chatId, User user, Chat chat, Integer editMessageId) throws Exception {
@@ -726,10 +866,10 @@ public class DomashkaUpdateProcessor {
         List<Homework> overdue = tasks.stream().filter(h -> h.getDueDate() != null && h.getDueDate().isBefore(today)).toList();
         List<Homework> active = tasks.stream().filter(h -> h.getDueDate() != null && !h.getDueDate().isBefore(today)).toList();
         List<Homework> noDue = tasks.stream().filter(h -> h.getDueDate() == null).toList();
-        String header = heading("📚 Все задания");
+        String header = heading("📚 Все домашки");
         if (tasks.isEmpty()) {
             clearNumberedList(chatId, user.getTelegramId());
-            deliverListMessage(chatId, editMessageId, header + "\nЗаданий нет.");
+            deliverListMessage(chatId, editMessageId, header + "\nДомашек нет.", true);
             return;
         }
         StringBuilder text = new StringBuilder(header);
@@ -737,29 +877,25 @@ public class DomashkaUpdateProcessor {
         int number = 1;
         if (!active.isEmpty()) {
             text.append("\n\n").append(heading("📌 Текущие:"));
-            for (Homework task : active) {
-                appendNumberedTask(text, number++, task, user, chat, true, true, true);
-                homeworkIds.add(task.getId());
-            }
+            number = appendSubjectGroupedTasks(text, number, active, user, chat, true, homeworkIds);
         }
         if (!overdue.isEmpty()) {
             text.append("\n\n").append(heading("⏳ Просроченные:"));
-            for (Homework task : overdue) {
-                appendNumberedTask(text, number++, task, user, chat, true, true, true);
-                homeworkIds.add(task.getId());
-            }
+            number = appendSubjectGroupedTasks(text, number, overdue, user, chat, true, homeworkIds);
         }
         if (!noDue.isEmpty()) {
             text.append("\n\n").append(heading("📝 Без срока:"));
-            for (Homework task : noDue) {
-                appendNumberedTask(text, number++, task, user, chat, true, true, true);
-                homeworkIds.add(task.getId());
-            }
+            number = appendSubjectGroupedTasks(text, number, noDue, user, chat, true, homeworkIds);
         }
-        appendCompletionHint(text);
-        Integer deliveredMessageId = deliverListMessage(chatId, editMessageId, text.toString());
-        rememberNumberedList(chatId, user.getTelegramId(), HomeworkListView.ALL, null, null,
-                deliveredMessageId, homeworkIds);
+        if (chat == null) appendCompletionHint(text);
+        Integer deliveredMessageId = deliverListMessage(chatId, editMessageId, text.toString(), true);
+        if (chat == null) {
+            rememberNumberedList(chatId, user.getTelegramId(), HomeworkListView.ALL, null, null,
+                    deliveredMessageId, homeworkIds);
+        } else {
+            clearNumberedList(chatId, user.getTelegramId());
+            clearNumberedListsForMessage(chatId, deliveredMessageId);
+        }
     }
 
     private void showSubjectPicker(long chatId, User user, Chat chat, Integer editMessageId,
@@ -767,8 +903,8 @@ public class DomashkaUpdateProcessor {
         showSubjectPicker(chatId, user, chat, editMessageId, requestedPage, adding, null);
     }
 
-    private void showSubjectPicker(long chatId, User user, Chat chat, Integer editMessageId,
-                                   long requestedPage, boolean adding, String notice) throws Exception {
+    private Integer showSubjectPicker(long chatId, User user, Chat chat, Integer editMessageId,
+                                      long requestedPage, boolean adding, String notice) throws Exception {
         List<Subject> subjects = chat == null ? subjectService.getPersonalSubjects(user) : subjectService.getGroupSubjects(chat);
         int pages = subjectPageCount(subjects.size());
         int page = (int) Math.max(1, Math.min(requestedPage, pages));
@@ -777,8 +913,18 @@ public class DomashkaUpdateProcessor {
             text = escapeHtml(notice) + "\n\n" + text;
         }
         InlineKeyboardMarkup markup = subjectPickerKeyboard(subjects, page, pages, adding);
-        if (editMessageId != null) edit(chatId, editMessageId, text, markup);
-        else send(chatId, text, markup);
+        Integer delivered;
+        if (editMessageId != null) {
+            delivered = edit(chatId, editMessageId, text, markup);
+        } else {
+            Message sent = send(chatId, text, markup);
+            delivered = sent == null ? null : sent.getMessageId();
+        }
+        if (adding && delivered != null) {
+            DialogSession session = sessions.get(chatId, user.getTelegramId());
+            if (session.getState() == DialogState.ADD_WAIT_SUBJECT) session.setMessageId(delivered);
+        }
+        return delivered;
     }
 
     private int subjectPageCount(int total) {
@@ -879,10 +1025,39 @@ public class DomashkaUpdateProcessor {
     }
 
     private void showSubjects(long chatId, User user, Chat chat, Integer editMessageId) throws Exception {
-        showSubjectPicker(chatId, user, chat, editMessageId, 1, false);
+        if (chat != null) {
+            showGroupSubjectsList(chatId, chat, editMessageId, null);
+        } else {
+            showSubjectPicker(chatId, user, chat, editMessageId, 1, false);
+        }
+    }
+
+    private void showGroupSubjectsList(long chatId, Chat chat, Integer editMessageId, String notice) throws Exception {
+        List<Subject> subjects = subjectService.getGroupSubjects(chat);
+        StringBuilder text = new StringBuilder(heading("📚 Предметы"));
+        if (notice != null && !notice.isBlank()) {
+            text.append("\n\n").append(escapeHtml(notice));
+        }
+        if (subjects.isEmpty()) {
+            text.append("\n\nПредметов пока нет. Администратор может добавить первый предмет.");
+        } else {
+            text.append("\n\n");
+            for (int i = 0; i < subjects.size(); i++) {
+                if (i > 0) text.append("\n");
+                text.append(i + 1).append(". ").append(escapeHtml(subjects.get(i).getName()));
+            }
+        }
+        InlineKeyboardMarkup markup = new InlineKeyboardMarkup(List.of(new InlineKeyboardRow(
+                button("Добавить предмет", CallbackAction.ADD_SUBJECT_ONLY), menuButton())));
+        if (editMessageId != null) edit(chatId, editMessageId, text.toString(), markup);
+        else send(chatId, text.toString(), markup);
     }
 
     private void showSubject(long chatId, User user, Chat chat, long subjectId, Integer editMessageId) throws Exception {
+        if (chat != null) {
+            showGroupSubjectsList(chatId, chat, editMessageId, null);
+            return;
+        }
         List<Subject> subjects = chat == null ? subjectService.getPersonalSubjects(user) : subjectService.getGroupSubjects(chat);
         Subject subject = subjects.stream().filter(s -> s.getId() == subjectId).findFirst().orElse(null);
         if (subject == null) {
@@ -899,7 +1074,7 @@ public class DomashkaUpdateProcessor {
         String header = heading("📚 Предмет " + subjectName);
         if (tasks.isEmpty()) {
             clearNumberedList(chatId, user.getTelegramId());
-            deliverListMessage(chatId, editMessageId, header + "\nЗаданий нет.");
+            deliverListMessage(chatId, editMessageId, header + "\nДомашек нет.");
             return;
         }
 
@@ -921,14 +1096,19 @@ public class DomashkaUpdateProcessor {
                     ? heading("📅 Без срока:")
                     : heading("📅 " + group.getKey().format(DATE_FORMAT) + ":"));
             for (Homework task : group.getValue()) {
-                appendNumberedTask(text, number++, task, user, chat, false, false, true);
+                appendNumberedTask(text, number++, task, user, chat, false, false, chat == null);
                 homeworkIds.add(task.getId());
             }
         }
-        appendCompletionHint(text);
+        if (chat == null) appendCompletionHint(text);
         Integer deliveredMessageId = deliverListMessage(chatId, editMessageId, text.toString());
-        rememberNumberedList(chatId, user.getTelegramId(), HomeworkListView.SUBJECT, null, subjectId,
-                deliveredMessageId, homeworkIds);
+        if (chat == null) {
+            rememberNumberedList(chatId, user.getTelegramId(), HomeworkListView.SUBJECT, null, subjectId,
+                    deliveredMessageId, homeworkIds);
+        } else {
+            clearNumberedList(chatId, user.getTelegramId());
+            clearNumberedListsForMessage(chatId, deliveredMessageId);
+        }
     }
 
     private void showCompletedSubjects(long chatId, User user, Chat chat, Integer editMessageId, long requestedPage) throws Exception {
@@ -966,13 +1146,13 @@ public class DomashkaUpdateProcessor {
         return chat == null ? homeworkService.personalCompleted(user) : homeworkService.groupCompleted(chat, user);
     }
 
-    private String completedHomeworkText(HomeworkCompletion completion, ZoneId zone) {
-        StringBuilder text = new StringBuilder(escapeHtml(completion.getHomework().getDescription()));
+    private String completedHomeworkMeta(HomeworkCompletion completion, ZoneId zone) {
+        StringBuilder text = new StringBuilder();
         if (completion.getCompletedAt() == null) {
-            text.append("\n✅ <b>Выполнено:</b> дата не указана");
+            text.append("✅ <b>Выполнено:</b> дата не указана");
         } else {
             var completedAt = completion.getCompletedAt().atZone(zone);
-            text.append("\n✅ <b>Выполнено:</b> ")
+            text.append("✅ <b>Выполнено:</b> ")
                     .append(completedAt.format(DATE_FORMAT))
                     .append(" ")
                     .append(completedAt.format(TIME_FORMAT));
@@ -994,15 +1174,16 @@ public class DomashkaUpdateProcessor {
         String header = heading("📚 Предмет: " + subject.getName());
         if (completed.isEmpty()) {
             clearNumberedList(chatId, user.getTelegramId());
-            deliverListMessage(chatId, editMessageId, header + "\nВыполненных заданий нет.");
+            deliverListMessage(chatId, editMessageId, header + "\nВыполненных домашек нет.");
             return;
         }
         ZoneId zone = zone(user, chat);
         StringBuilder text = new StringBuilder(header);
         int number = 1;
         for (HomeworkCompletion completion : completed) {
-            text.append("\n\n<b>").append(number++).append(".</b> ")
-                    .append(completedHomeworkText(completion, zone));
+            text.append("\n\n<b>").append(number++).append(".</b>\n")
+                    .append(quoteTaskDescription(escapeHtml(completion.getHomework().getDescription())))
+                    .append("\n").append(completedHomeworkMeta(completion, zone));
         }
         clearNumberedList(chatId, user.getTelegramId());
         deliverListMessage(chatId, editMessageId, text.toString());
@@ -1028,8 +1209,9 @@ public class DomashkaUpdateProcessor {
         for (List<HomeworkCompletion> group : bySubject.values()) {
             text.append("\n\n").append(heading("📚 Предмет: " + group.get(0).getHomework().getSubject().getName()));
             for (HomeworkCompletion completion : group) {
-                text.append("\n\n<b>").append(number++).append(".</b> ")
-                        .append(completedHomeworkText(completion, zone));
+                text.append("\n\n<b>").append(number++).append(".</b>\n")
+                        .append(quoteTaskDescription(escapeHtml(completion.getHomework().getDescription())))
+                        .append("\n").append(completedHomeworkMeta(completion, zone));
             }
         }
         clearNumberedList(chatId, user.getTelegramId());
@@ -1047,11 +1229,109 @@ public class DomashkaUpdateProcessor {
                 + "⏰ <b>Время уведомлений:</b> " + notificationTime.format(TIME_FORMAT) + "\n"
                 + "🗓 <b>Напоминать заранее:</b> " + reminderDaysSummary(reminderDays)
                 + "\n\n" + (enabled
-                ? "Напоминания приходят в выбранное время, а в день сдачи я напомню ещё раз."
+                ? "Обычно напоминания приходят в выбранное время, а в день сдачи я напомню ещё раз. "
+                  + "Если выбранные дни уже прошли, пришлю запасное напоминание в 07:00 или раньше, если срок наступает раньше."
                 : "Включите уведомления, когда захотите снова получать напоминания.");
         InlineKeyboardMarkup markup = settingsKeyboard(enabled);
         if (editMessageId != null) edit(chatId, editMessageId, text, markup);
         else send(chatId, text, markup);
+    }
+
+    private boolean isAdmin(long userId) {
+        return userId == adminChatId;
+    }
+
+    private void showAdminPanel(long chatId, Integer messageId, String notice) throws Exception {
+        String text = heading("🛠 Админ-панель") + "\n\n"
+                + "Пользователей: " + adminService.allUsers().size() + "\n"
+                + "Групп: " + adminService.allChats().size();
+        if (notice != null && !notice.isBlank()) {
+            text += "\n\n" + escapeHtml(notice);
+        }
+        boolean mutedByAdmin = adminService.areNotificationsMutedByAdmin();
+        InlineKeyboardMarkup markup = adminPanelKeyboard(mutedByAdmin);
+        if (messageId != null) edit(chatId, messageId, text, markup);
+        else send(chatId, text, markup);
+    }
+
+    private InlineKeyboardMarkup adminPanelKeyboard(boolean mutedByAdmin) {
+        return new InlineKeyboardMarkup(List.of(
+                new InlineKeyboardRow(button("📢 Рассылка", CallbackAction.ADMIN_BROADCAST)),
+                new InlineKeyboardRow(button(mutedByAdmin ? "🔔 Включить уведомления всем"
+                                : "🔕 Отключить уведомления всем",
+                        CallbackAction.ADMIN_DISABLE_NOTIFICATIONS)),
+                new InlineKeyboardRow(button("📚 Разослать всем домашки",
+                        CallbackAction.ADMIN_SEND_ALL_HOMEWORKS)),
+                new InlineKeyboardRow(menuButton())));
+    }
+
+    private InlineKeyboardMarkup adminBackKeyboard() {
+        return new InlineKeyboardMarkup(List.of(
+                new InlineKeyboardRow(button("← В админ-панель", CallbackAction.ADMIN_PANEL))));
+    }
+
+    private void handleAdminBroadcast(Message message, DialogSession session, boolean group) throws Exception {
+        long chatId = message.getChatId();
+        long userId = message.getFrom().getId();
+        Integer promptMessageId = session.getMessageId();
+        session.reset();
+        if (group || !isAdmin(userId)) return;
+
+        String text = message.getText();
+        if (text == null || text.isBlank()) return;
+        String broadcast = "📢 Сообщение от администратора\n\n" + text;
+        if (broadcast.length() > 4096) {
+            String tooLong = "Текст рассылки слишком длинный. Максимум 4096 символов.";
+            if (promptMessageId != null) edit(chatId, promptMessageId, tooLong, adminBackKeyboard());
+            else send(chatId, tooLong, adminBackKeyboard());
+            return;
+        }
+
+        int sent = 0;
+        int errors = 0;
+        for (Long recipientId : adminService.allRecipientChatIds()) {
+            if (recipientId == adminChatId) continue;
+            try {
+                sendPlain(recipientId, broadcast);
+                sent++;
+            } catch (Exception exception) {
+                errors++;
+            }
+        }
+        String result = heading("📢 Рассылка") + "\n\nОтправлено: " + sent + "\nОшибок: " + errors;
+        if (promptMessageId != null) edit(chatId, promptMessageId, result, adminBackKeyboard());
+        else send(chatId, result, adminBackKeyboard());
+    }
+
+    private SendAllResult sendAllHomeworksToEveryone(User admin) {
+        int usersSent = 0;
+        int chatsSent = 0;
+        int errors = 0;
+        for (User recipient : adminService.allUsers()) {
+            if (recipient.getTelegramId() == adminChatId) continue;
+            try {
+                showAll(recipient.getTelegramId(), recipient, null, null);
+                usersSent++;
+            } catch (Exception exception) {
+                errors++;
+            }
+        }
+        for (Chat group : adminService.allChats()) {
+            try {
+                showAll(group.getTelegramChatId(), admin, group, null);
+                chatsSent++;
+            } catch (Exception exception) {
+                errors++;
+            }
+        }
+        return new SendAllResult(usersSent, chatsSent, errors);
+    }
+
+    private void sendPlain(long chatId, String text) throws Exception {
+        telegramClient.execute(SendMessage.builder()
+                .chatId(Long.toString(chatId))
+                .text(text)
+                .build());
     }
 
     private List<Integer> selectedReminderDays(User user, Chat chat) {
@@ -1311,6 +1591,16 @@ public class DomashkaUpdateProcessor {
         }
     }
 
+    private void expireGroupDialogs(long chatId) {
+        Instant cutoff = Instant.now().minus(GROUP_DIALOG_TTL);
+        for (DialogSessionStore.ActiveDialog dialog : sessions.findActiveGroup(chatId)) {
+            if (!dialog.session().getUpdatedAt().isBefore(cutoff)) continue;
+            sessions.clear(chatId, dialog.userId());
+            deleteMessage(chatId, dialog.session().getPromptMessageId());
+            deleteMessage(chatId, dialog.session().getMessageId());
+        }
+    }
+
     private void deleteMessage(long chatId, Integer messageId) {
         if (messageId == null) return;
         try {
@@ -1321,8 +1611,13 @@ public class DomashkaUpdateProcessor {
     }
 
     private Integer deliverListMessage(long chatId, Integer editMessageId, String text) throws Exception {
+        return deliverListMessage(chatId, editMessageId, text, false);
+    }
+
+    private Integer deliverListMessage(long chatId, Integer editMessageId, String text,
+                                       boolean notifyInGroup) throws Exception {
         if (editMessageId != null) return edit(chatId, editMessageId, text, backKeyboard());
-        Message sent = send(chatId, text, backKeyboard());
+        Message sent = send(chatId, text, backKeyboard(), notifyInGroup);
         return sent == null ? null : sent.getMessageId();
     }
 
@@ -1330,7 +1625,30 @@ public class DomashkaUpdateProcessor {
                                     boolean showSubject, boolean showDueDate, boolean showDoneMark) {
         text.append("\n\n<b>").append(number).append(".</b>");
         if (showDoneMark && homeworkService.isDone(task, user)) text.append(" ✅");
-        text.append(" ").append(homeworkText(task, user, chat, showSubject, showDueDate));
+        text.append("\n").append(quoteTaskDescription(homeworkBody(task, showSubject)));
+        String deadline = homeworkDeadline(task, showDueDate);
+        if (!deadline.isEmpty()) text.append("\n").append(deadline);
+    }
+
+    private static String quoteTaskDescription(String value) {
+        return "<blockquote>" + value + "</blockquote>";
+    }
+
+    private int appendSubjectGroupedTasks(StringBuilder text, int number, List<Homework> tasks,
+                                          User user, Chat chat, boolean showDueDate,
+                                          List<Long> homeworkIds) {
+        Map<String, List<Homework>> bySubject = new LinkedHashMap<>();
+        for (Homework task : tasks) {
+            bySubject.computeIfAbsent(task.getSubject().getName(), ignored -> new ArrayList<>()).add(task);
+        }
+        for (Map.Entry<String, List<Homework>> group : bySubject.entrySet()) {
+            text.append("\n\n").append(heading("📖 Предмет: " + group.getKey()));
+            for (Homework task : group.getValue()) {
+                appendNumberedTask(text, number++, task, user, chat, false, showDueDate, chat == null);
+                homeworkIds.add(task.getId());
+            }
+        }
+        return number;
     }
 
     private void appendCompletionHint(StringBuilder text) {
@@ -1375,6 +1693,7 @@ public class DomashkaUpdateProcessor {
     }
 
     private boolean tryHandleHomeworkNumbers(Message message, boolean group) throws Exception {
+        if (group) return false;
         long chatId = message.getChatId();
         long userId = message.getFrom().getId();
         NumberedHomeworkList list = numberedLists.get(new ListContextKey(chatId, userId));
@@ -1414,9 +1733,9 @@ public class DomashkaUpdateProcessor {
 
     private void rerenderNumberedList(NumberedHomeworkList list, long chatId, User user, Chat chat) throws Exception {
         switch (list.view()) {
-            case TODAY -> showTasks(chatId, user, chat, list.date(), "Задания на сегодня",
+            case TODAY -> showTasks(chatId, user, chat, list.date(), "Домашки на сегодня",
                     list.messageId(), HomeworkListView.TODAY);
-            case TOMORROW -> showTasks(chatId, user, chat, list.date(), "Задания на завтра",
+            case TOMORROW -> showTasks(chatId, user, chat, list.date(), "Домашки на завтра",
                     list.messageId(), HomeworkListView.TOMORROW);
             case WEEK -> showWeek(chatId, user, chat, list.messageId(), list.date());
             case ALL -> showAll(chatId, user, chat, list.messageId());
@@ -1439,7 +1758,7 @@ public class DomashkaUpdateProcessor {
                                   boolean showDueDateInCards, String title,
                                   List<Homework> tasks, User user, Chat chat) throws Exception {
         boolean hasTasks = !tasks.isEmpty();
-        String header = heading(title) + (hasTasks ? "" : "\nЗаданий нет.");
+        String header = heading(title) + (hasTasks ? "" : "\nДомашек нет.");
         InlineKeyboardMarkup headerMarkup = withBack && !hasTasks ? backKeyboard() : EMPTY_KEYBOARD;
         if (editMessageId != null) edit(chatId, editMessageId, header, headerMarkup);
         else if (withBack && !hasTasks) send(chatId, header, headerMarkup);
@@ -1500,18 +1819,27 @@ public class DomashkaUpdateProcessor {
 
     private String homeworkText(Homework task, User user, Chat chat,
                                 boolean showSubject, boolean showDueDate) {
+        String body = homeworkBody(task, showSubject);
+        String deadline = homeworkDeadline(task, showDueDate);
+        return deadline.isEmpty() ? body : body + "\n" + deadline;
+    }
+
+    private String homeworkBody(Homework task, boolean showSubject) {
         StringBuilder text = new StringBuilder();
         if (showSubject) text.append("📖 <b>Предмет: ").append(escapeHtml(task.getSubject().getName())).append("</b>\n");
         text.append(escapeHtml(task.getDescription()));
+        return text.toString();
+    }
+
+    private String homeworkDeadline(Homework task, boolean showDueDate) {
         if (task.getDueDate() != null) {
             if (showDueDate) {
-                text.append("\n<b>Срок:</b> ").append(escapeHtml(dueLabel(task.getDueDate(), task.getDueTime())));
+                return "<b>Срок:</b> " + escapeHtml(dueLabel(task.getDueDate(), task.getDueTime()));
             } else if (task.getDueTime() != null) {
-                text.append("\n<b>Время:</b> ").append(task.getDueTime().format(TIME_FORMAT));
+                return "<b>Время:</b> " + task.getDueTime().format(TIME_FORMAT);
             }
         }
-        if (chat != null) text.append("\n<b>Выполнили:</b> ").append(homeworkService.completionCount(task));
-        return text.toString();
+        return "";
     }
 
     private InlineKeyboardMarkup homeworkKeyboard(Homework task, boolean done) {
@@ -1523,7 +1851,7 @@ public class DomashkaUpdateProcessor {
     private void toggleDone(long chatId, Integer messageId, User user, Chat chat, long homeworkId) throws Exception {
         Homework homework = homeworkService.findById(homeworkId).orElse(null);
         if (homework == null || !belongsToSpace(homework, user, chat)) {
-            edit(chatId, messageId, "Задание не найдено.", backKeyboard());
+            edit(chatId, messageId, "Домашка не найдена.", backKeyboard());
             return;
         }
         boolean done = homeworkService.toggleDone(homework, user);
@@ -1554,14 +1882,21 @@ public class DomashkaUpdateProcessor {
         forceReply.setSelective(true);
         SendMessage request = SendMessage.builder().chatId(Long.toString(chatId)).text(text)
                 .parseMode(ParseMode.HTML)
+                .disableNotification(chatId < 0)
                 .replyMarkup(forceReply).build();
         return telegramClient.execute(request);
     }
 
-    private Message send(long chatId, String text) throws Exception { return send(chatId, text, null); }
+    private Message send(long chatId, String text) throws Exception { return send(chatId, text, null, false); }
     private Message send(long chatId, String text, org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboard markup) throws Exception {
+        return send(chatId, text, markup, false);
+    }
+    private Message send(long chatId, String text,
+                         org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboard markup,
+                         boolean notifyInGroup) throws Exception {
         SendMessage request = SendMessage.builder().chatId(Long.toString(chatId)).text(text)
-                .parseMode(ParseMode.HTML).replyMarkup(markup).build();
+                .parseMode(ParseMode.HTML).replyMarkup(markup)
+                .disableNotification(chatId < 0 && !notifyInGroup).build();
         return telegramClient.execute(request);
     }
 
@@ -1610,6 +1945,21 @@ public class DomashkaUpdateProcessor {
         return InlineKeyboardButton.builder().text(text).callbackData(CallbackData.of(action, payload).encode()).build();
     }
 
+    private boolean isCompletionAction(CallbackAction action) {
+        return switch (action) {
+            case COMPLETED, ALL_COMPLETED, OPEN_COMPLETED_SUBJECT, COMPLETED_SUBJECTS_PAGE, TOGGLE_DONE -> true;
+            default -> false;
+        };
+    }
+
+    private boolean isDraftOnlyAction(CallbackAction action) {
+        return switch (action) {
+            case SAVE_PENDING, EDIT_PENDING, CANCEL_PENDING, NO_DUE,
+                    SELECT_SUBJECT, ADD_SUBJECT, SUBJECTS_PAGE -> true;
+            default -> false;
+        };
+    }
+
     private boolean isGroup(MaybeInaccessibleMessage message) {
         String type = message.getChat().getType();
         return "group".equals(type) || "supergroup".equals(type);
@@ -1631,13 +1981,25 @@ public class DomashkaUpdateProcessor {
     }
     private String startText(boolean group) {
         String hello = group
-                ? "Домашка подключена к группе. Просматривать задания могут все участники; добавлять их могут только администраторы."
-                : "Домашка помогает хранить домашние задания и напоминать о сроках.";
+                ? "Домашка подключена к группе. Просматривать домашки могут все участники; добавлять их могут только администраторы."
+                : "Домашка помогает хранить домашки и напоминать о сроках.";
         return hello + "\n\nВсе разделы доступны в /menu. Список команд - в /help.";
     }
 
-    private String helpText() {
-        return "<b>Команды Домашки</b>\n/start — запуск\n/restart — сбросить диалог и начать заново\n/menu — меню\n/add — добавить задание\n/today — сегодня\n/tomorrow — завтра\n/week — ближайшие 7 дней\n/dom — все задания\n/subjects — предметы\n/settings — настройки\n\nВ группах добавлять задания могут только администраторы. Обычные сообщения бот не обрабатывает, кроме номеров заданий из последнего списка.\n<b>Формат добавления домашки одним сообщением:</b>\n/add [Название предмета]\n[Описание домашки]\n[Дата] [Время]\nВремя необязательно: 18:00, 18.00, 18-00 или 18.\nВ пошаговом добавлении дата и время спрашиваются отдельно; срок можно пропустить кнопкой «Пропустить».\n\n<b>Отметить выполненные задания:</b> отправьте их номера через запятую, например: 1, 3.";
+    private String helpText(boolean group) {
+        String behavior = group
+                ? "Добавлять домашки могут только администраторы. Обычные сообщения бот не обрабатывает."
+                : "В группах добавлять домашки могут только администраторы. Обычные сообщения бот не обрабатывает, кроме номеров домашек из последнего списка.";
+        String text = "<b>Команды Домашки</b>\n/start — запуск\n/restart — сбросить диалог и начать заново\n/menu — меню\n/add — добавить домашку\n/today — сегодня\n/tomorrow — завтра\n/week — ближайшие 7 дней\n/dom — все домашки\n/subjects — предметы\n/settings — настройки\n\n"
+                + behavior + "\n"
+                + "<b>Формат добавления домашки одним сообщением:</b>\n"
+                + "/add [Название предмета]\n[Описание домашки]\n[Дата] [Время]\n"
+                + "Время необязательно: 18:00, 18.00, 18-00 или 18.\n"
+                + "В пошаговом добавлении дата и время спрашиваются отдельно; срок можно пропустить кнопкой «Пропустить».";
+        if (!group) {
+            text += "\n\n<b>Отметить выполненные домашки:</b> отправьте их номера через запятую, например: 1, 3.";
+        }
+        return text;
     }
     private long extractChatId(Update update) {
         if (update.hasMessage() && update.getMessage().getChatId() != null) return update.getMessage().getChatId();

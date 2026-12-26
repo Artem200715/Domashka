@@ -38,7 +38,7 @@ public class Notification {
     private Homework homework;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "kind", nullable = false, length = 16)
+    @Column(name = "kind", nullable = false, length = 16, columnDefinition = "varchar(16)")
     private NotificationKind kind;
 
     @Column(name = "scheduled_at", nullable = false)

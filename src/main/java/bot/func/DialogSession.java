@@ -1,6 +1,7 @@
 package bot.func;
 
 import bot.Domashka.DialogState;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
 
@@ -14,6 +15,7 @@ public final class DialogSession {
     private LocalTime dueTime;
     private Integer messageId;
     private Integer promptMessageId;
+    private Instant updatedAt = Instant.now();
 
     public DialogState getState() { return state; }
     public void setState(DialogState state) { this.state = state; }
@@ -31,6 +33,8 @@ public final class DialogSession {
     public void setMessageId(Integer messageId) { this.messageId = messageId; }
     public Integer getPromptMessageId() { return promptMessageId; }
     public void setPromptMessageId(Integer promptMessageId) { this.promptMessageId = promptMessageId; }
+    public Instant getUpdatedAt() { return updatedAt; }
+    public void touch() { updatedAt = Instant.now(); }
 
     public void reset() {
         state = DialogState.IDLE;

@@ -25,6 +25,10 @@ public enum CallbackAction {
     EDIT_NOTIFICATION_TIME(PayloadType.NONE),
     MULTIPLE_REMINDERS(PayloadType.NONE),
     ALL_REMINDER_DAYS(PayloadType.NONE),
+    ADMIN_PANEL(PayloadType.NONE),
+    ADMIN_BROADCAST(PayloadType.NONE),
+    ADMIN_DISABLE_NOTIFICATIONS(PayloadType.NONE),
+    ADMIN_SEND_ALL_HOMEWORKS(PayloadType.NONE),
     COMPLETED(PayloadType.NONE),
     ALL_COMPLETED(PayloadType.NONE),
 

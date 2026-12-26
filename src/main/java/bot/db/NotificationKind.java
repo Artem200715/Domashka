@@ -8,7 +8,9 @@ public enum NotificationKind {
     DAY_BEFORE_4,
     DAY_BEFORE_5,
     DAY_BEFORE_6,
-    DUE_DAY;
+    MORNING_FALLBACK,
+    DUE_DAY,
+    EXPIRED;
 
     public static NotificationKind forLeadDays(int daysBefore) {
         return switch (daysBefore) {

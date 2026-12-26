@@ -81,7 +81,7 @@ public class SubjectService {
     @Transactional
     public void deleteIfEmpty(Subject subject) {
         if (homeworkRepository.existsBySubject(subject)) {
-            throw new IllegalStateException("Нельзя удалить предмет, пока в нём есть задания");
+            throw new IllegalStateException("Нельзя удалить предмет, пока в нём есть домашки");
         }
         subjectRepository.delete(subject);
     }

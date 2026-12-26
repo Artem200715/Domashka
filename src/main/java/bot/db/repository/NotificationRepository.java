@@ -9,6 +9,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -17,6 +18,32 @@ public interface NotificationRepository extends JpaRepository<Notification, Long
     Optional<Notification> findByHomeworkAndKind(Homework homework, NotificationKind kind);
 
     List<Notification> findAllByHomework(Homework homework);
+
+    @Query("""
+            select new bot.db.repository.NotificationSnapshot(
+                n.id, h.id, n.kind, n.scheduledAt, n.sentAt)
+            from Notification n
+            join n.homework h
+            where h.id in :homeworkIds
+            """)
+    List<NotificationSnapshot> findSnapshotsByHomeworkIds(
+            @Param("homeworkIds") Collection<Long> homeworkIds);
+
+    @Modifying
+    @Query("""
+            update Notification n
+            set n.scheduledAt = :scheduledAt
+            where n.id = :id and n.sentAt is null
+            """)
+    int updateScheduledAtIfUnsent(@Param("id") Long id,
+                                  @Param("scheduledAt") Instant scheduledAt);
+
+    @Modifying
+    @Query("""
+            delete from Notification n
+            where n.id = :id and n.sentAt is null
+            """)
+    int deleteUnsentById(@Param("id") Long id);
 
     @Modifying
     @Query("""
@@ -31,6 +58,13 @@ public interface NotificationRepository extends JpaRepository<Notification, Long
             where n.homework = :homework
             """)
     int deleteAllByHomework(@Param("homework") Homework homework);
+
+    @Modifying
+    @Query("""
+            delete from Notification n
+            where n.sentAt is null
+            """)
+    int deleteAllUnsent();
 
     @Query("""
             select n from Notification n

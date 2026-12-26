@@ -34,5 +34,8 @@ public enum DialogState {
     SUBJECT_ADD_WAIT_NAME,
 
     /** Ждём время, в которое присылать уведомления. */
-    SETTINGS_WAIT_NOTIFICATION_TIME
+    SETTINGS_WAIT_NOTIFICATION_TIME,
+
+    /** Администратор вводит текст рассылки для всех пользователей и групп. */
+    ADMIN_WAIT_BROADCAST_TEXT
 }

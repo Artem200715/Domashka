@@ -164,7 +164,7 @@ public class HomeworkService {
 
     private static void validateDescription(String description) {
         if (description == null || description.isBlank()) {
-            throw new IllegalArgumentException("Описание задания не может быть пустым");
+            throw new IllegalArgumentException("Описание домашки не может быть пустым");
         }
     }
 }
