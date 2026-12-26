@@ -8,6 +8,7 @@ import java.util.Optional;
  */
 public enum BotCommand {
     START("/start", "Регистрация и запуск бота"),
+    RESTART("/restart", "Сбросить диалог и начать заново"),
     HELP("/help", "Справка"),
     MENU("/menu", "Главное меню"),
     ADD("/add", "Добавление задания"),

@@ -7,6 +7,7 @@ public enum CallbackAction {
     MENU(PayloadType.NONE),
     ADD(PayloadType.NONE),
     ADD_SUBJECT(PayloadType.NONE),
+    ADD_SUBJECT_ONLY(PayloadType.NONE),
     SAVE_PENDING(PayloadType.NONE),
     SET_DUE_TODAY(PayloadType.NONE),
     SET_DUE_TOMORROW(PayloadType.NONE),
@@ -20,16 +21,26 @@ public enum CallbackAction {
     SUBJECTS(PayloadType.NONE),
     SETTINGS(PayloadType.NONE),
     TOGGLE_NOTIFICATIONS(PayloadType.NONE),
+    EDIT_TIMEZONE(PayloadType.NONE),
+    EDIT_NOTIFICATION_TIME(PayloadType.NONE),
+    MULTIPLE_REMINDERS(PayloadType.NONE),
+    ALL_REMINDER_DAYS(PayloadType.NONE),
+    COMPLETED(PayloadType.NONE),
+    ALL_COMPLETED(PayloadType.NONE),
 
     SELECT_SUBJECT(PayloadType.SUBJECT_ID),
     OPEN_SUBJECT(PayloadType.SUBJECT_ID),
     RENAME_SUBJECT(PayloadType.SUBJECT_ID),
     DELETE_SUBJECT(PayloadType.SUBJECT_ID),
+    OPEN_COMPLETED_SUBJECT(PayloadType.SUBJECT_ID),
 
-    EDIT_HOMEWORK(PayloadType.HOMEWORK_ID),
-    DELETE_HOMEWORK(PayloadType.HOMEWORK_ID),
     TOGGLE_DONE(PayloadType.HOMEWORK_ID),
 
+    SUBJECTS_PAGE(PayloadType.PAGE_NUMBER),
+    SUBJECTS_LIST_PAGE(PayloadType.PAGE_NUMBER),
+    COMPLETED_SUBJECTS_PAGE(PayloadType.PAGE_NUMBER),
+
+    SET_REMINDER_DAYS(PayloadType.DAY_NUMBER),
     SET_TIMEZONE(PayloadType.TIMEZONE);
 
     /**
@@ -39,6 +50,8 @@ public enum CallbackAction {
         NONE,
         SUBJECT_ID,
         HOMEWORK_ID,
+        PAGE_NUMBER,
+        DAY_NUMBER,
         TIMEZONE
     }
 

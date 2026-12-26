@@ -9,6 +9,7 @@ import jakarta.persistence.Table;
 import org.hibernate.annotations.CreationTimestamp;
 
 import java.time.Instant;
+import java.time.LocalTime;
 
 @Entity(name = "Chat")
 @Table(name = "chats")
@@ -30,6 +31,15 @@ public class Chat {
 
     @Column(name = "notifications_enabled", nullable = false)
     private boolean notificationsEnabled = true;
+
+    @Column(name = "notification_time", nullable = false, columnDefinition = "time default '16:00:00'")
+    private LocalTime notificationTime = LocalTime.of(16, 0);
+
+    @Column(name = "reminder_days_before", nullable = false, columnDefinition = "integer default 1")
+    private int reminderDaysBefore = 1;
+
+    @Column(name = "reminder_days_mask", nullable = false, columnDefinition = "integer default -1")
+    private int reminderDaysMask = -1;
 
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false)
@@ -76,6 +86,30 @@ public class Chat {
 
     public void setNotificationsEnabled(boolean notificationsEnabled) {
         this.notificationsEnabled = notificationsEnabled;
+    }
+
+    public LocalTime getNotificationTime() {
+        return notificationTime;
+    }
+
+    public void setNotificationTime(LocalTime notificationTime) {
+        this.notificationTime = notificationTime;
+    }
+
+    public int getReminderDaysBefore() {
+        return reminderDaysBefore;
+    }
+
+    public void setReminderDaysBefore(int reminderDaysBefore) {
+        this.reminderDaysBefore = reminderDaysBefore;
+    }
+
+    public int getReminderDaysMask() {
+        return reminderDaysMask;
+    }
+
+    public void setReminderDaysMask(int reminderDaysMask) {
+        this.reminderDaysMask = reminderDaysMask;
     }
 
     public Instant getCreatedAt() {

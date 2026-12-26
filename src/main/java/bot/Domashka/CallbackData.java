@@ -39,9 +39,18 @@ public record CallbackData(CallbackAction action, String payload) {
                     throw new IllegalArgumentException("Действие " + action + " не принимает payload");
                 }
             }
-            case SUBJECT_ID, HOMEWORK_ID -> {
+            case SUBJECT_ID, HOMEWORK_ID, PAGE_NUMBER -> {
                 if (!isCanonicalPositiveId(payload)) {
-                    throw new IllegalArgumentException("Действие " + action + " требует положительный ID");
+                    throw new IllegalArgumentException("Действие " + action + " требует положительное число в payload");
+                }
+            }
+            case DAY_NUMBER -> {
+                if (!isCanonicalPositiveId(payload)) {
+                    throw new IllegalArgumentException("Действие " + action + " требует число дней от 1 до 6");
+                }
+                long days = Long.parseLong(payload);
+                if (days < 1 || days > 6) {
+                    throw new IllegalArgumentException("Действие " + action + " требует число дней от 1 до 6");
                 }
             }
             case TIMEZONE -> {
@@ -154,7 +163,7 @@ public record CallbackData(CallbackAction action, String payload) {
     }
 
     /**
-     * Возвращает ID из payload действия предмета или задания.
+     * Возвращает положительное число из payload: ID предмета/задания или номер страницы.
      *
      * @throws IllegalStateException если действие не несёт ID
      */
@@ -173,7 +182,9 @@ public record CallbackData(CallbackAction action, String payload) {
 
     private static boolean acceptsId(CallbackAction action) {
         return action.getPayloadType() == CallbackAction.PayloadType.SUBJECT_ID
-                || action.getPayloadType() == CallbackAction.PayloadType.HOMEWORK_ID;
+                || action.getPayloadType() == CallbackAction.PayloadType.HOMEWORK_ID
+                || action.getPayloadType() == CallbackAction.PayloadType.PAGE_NUMBER
+                || action.getPayloadType() == CallbackAction.PayloadType.DAY_NUMBER;
     }
 
     private static boolean isCanonicalPositiveId(String value) {

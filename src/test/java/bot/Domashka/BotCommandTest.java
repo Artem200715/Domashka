@@ -15,6 +15,7 @@ class BotCommandTest {
     void recognizesAllCommands() {
         List<BotCommand> expected = List.of(
                 BotCommand.START,
+                BotCommand.RESTART,
                 BotCommand.HELP,
                 BotCommand.MENU,
                 BotCommand.ADD,

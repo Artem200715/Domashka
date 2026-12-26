@@ -16,16 +16,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CallbackDataTest {
 
     private static final List<String> NONE_ACTIONS = List.of(
-            "MENU", "ADD", "ADD_SUBJECT", "SAVE_PENDING", "SET_DUE_TODAY", "SET_DUE_TOMORROW",
+            "MENU", "ADD", "ADD_SUBJECT", "ADD_SUBJECT_ONLY", "SAVE_PENDING", "SET_DUE_TODAY", "SET_DUE_TOMORROW",
             "NO_DUE", "EDIT_PENDING", "CANCEL_PENDING", "TODAY", "TOMORROW", "WEEK", "DOM",
-            "SUBJECTS", "SETTINGS", "TOGGLE_NOTIFICATIONS"
+            "SUBJECTS", "SETTINGS", "TOGGLE_NOTIFICATIONS", "EDIT_TIMEZONE", "EDIT_NOTIFICATION_TIME",
+            "MULTIPLE_REMINDERS", "ALL_REMINDER_DAYS", "COMPLETED", "ALL_COMPLETED"
     );
     private static final List<String> SUBJECT_ID_ACTIONS = List.of(
-            "SELECT_SUBJECT", "OPEN_SUBJECT", "RENAME_SUBJECT", "DELETE_SUBJECT"
+            "SELECT_SUBJECT", "OPEN_SUBJECT", "RENAME_SUBJECT", "DELETE_SUBJECT", "OPEN_COMPLETED_SUBJECT"
     );
     private static final List<String> HOMEWORK_ID_ACTIONS = List.of(
-            "EDIT_HOMEWORK", "DELETE_HOMEWORK", "TOGGLE_DONE"
+            "TOGGLE_DONE"
     );
+    private static final List<String> PAGE_ACTIONS = List.of(
+            "SUBJECTS_PAGE", "SUBJECTS_LIST_PAGE", "COMPLETED_SUBJECTS_PAGE"
+    );
+    private static final List<String> DAY_ACTIONS = List.of("SET_REMINDER_DAYS");
 
     @Test
     void enumContainsExactlyTheSpecifiedActionsAndPayloadTypes() {
@@ -33,6 +38,8 @@ class CallbackDataTest {
                 CallbackAction.PayloadType.NONE, NONE_ACTIONS,
                 CallbackAction.PayloadType.SUBJECT_ID, SUBJECT_ID_ACTIONS,
                 CallbackAction.PayloadType.HOMEWORK_ID, HOMEWORK_ID_ACTIONS,
+                CallbackAction.PayloadType.PAGE_NUMBER, PAGE_ACTIONS,
+                CallbackAction.PayloadType.DAY_NUMBER, DAY_ACTIONS,
                 CallbackAction.PayloadType.TIMEZONE, List.of("SET_TIMEZONE")
         );
 
@@ -124,6 +131,21 @@ class CallbackDataTest {
     }
 
     @Test
+    void reminderDaysPayloadAcceptsOnlyOneToSix() {
+        for (long day = 1; day <= 6; day++) {
+            CallbackData data = CallbackData.of(CallbackAction.SET_REMINDER_DAYS, day);
+            assertEquals("set_reminder_days:" + day, data.encode());
+            assertEquals(day, data.longPayload());
+            assertEquals(data, CallbackData.parse(data.encode()).orElseThrow());
+        }
+        for (String invalid : List.of("0", "7", "-1", "01", "abc")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> CallbackData.of(CallbackAction.SET_REMINDER_DAYS, invalid));
+            assertTrue(CallbackData.parse("set_reminder_days:" + invalid).isEmpty());
+        }
+    }
+
+    @Test
     void rejectsPayloadForNoneActions() {
         assertThrows(IllegalArgumentException.class, () -> CallbackData.of(CallbackAction.MENU, "1"));
         assertThrows(IllegalArgumentException.class, () -> CallbackData.of(CallbackAction.MENU, (String) null));
@@ -134,7 +156,7 @@ class CallbackDataTest {
     @Test
     void rejectsMissingPayloadForActionsThatRequireIt() {
         assertThrows(IllegalArgumentException.class, () -> CallbackData.of(CallbackAction.SELECT_SUBJECT));
-        assertThrows(IllegalArgumentException.class, () -> CallbackData.of(CallbackAction.EDIT_HOMEWORK));
+        assertThrows(IllegalArgumentException.class, () -> CallbackData.of(CallbackAction.TOGGLE_DONE));
         assertThrows(IllegalArgumentException.class, () -> CallbackData.of(CallbackAction.SET_TIMEZONE));
         assertThrows(IllegalArgumentException.class, () -> new CallbackData(CallbackAction.SELECT_SUBJECT, null));
         assertThrows(IllegalArgumentException.class, () -> new CallbackData(CallbackAction.SET_TIMEZONE, null));
@@ -270,9 +292,12 @@ class CallbackDataTest {
                 CallbackAction.OPEN_SUBJECT,
                 CallbackAction.RENAME_SUBJECT,
                 CallbackAction.DELETE_SUBJECT,
-                CallbackAction.EDIT_HOMEWORK,
-                CallbackAction.DELETE_HOMEWORK,
-                CallbackAction.TOGGLE_DONE
+                CallbackAction.OPEN_COMPLETED_SUBJECT,
+                CallbackAction.TOGGLE_DONE,
+                CallbackAction.SUBJECTS_PAGE,
+                CallbackAction.SUBJECTS_LIST_PAGE,
+                CallbackAction.COMPLETED_SUBJECTS_PAGE,
+                CallbackAction.SET_REMINDER_DAYS
         );
     }
 }
