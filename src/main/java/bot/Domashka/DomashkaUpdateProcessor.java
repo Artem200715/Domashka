@@ -208,8 +208,17 @@ public class DomashkaUpdateProcessor {
             }
             case HELP -> showNavigationMessage(chatId, telegramUserId, group,
                     navigationEditMessageId, helpText(group), backKeyboard());
-            case MENU -> showNavigationMessage(chatId, telegramUserId, group,
-                    navigationEditMessageId, mainMenuText(), menuKeyboard(group, telegramUserId));
+            case MENU -> {
+                if (group) {
+                    sessions.clearNavigationMessage(chatId, navigationEditMessageId);
+                    deleteMessage(chatId, navigationEditMessageId);
+                    showNavigationMessage(chatId, telegramUserId, true, null,
+                            mainMenuText(), menuKeyboard(true, telegramUserId));
+                } else {
+                    showNavigationMessage(chatId, telegramUserId, false,
+                            navigationEditMessageId, mainMenuText(), menuKeyboard(false, telegramUserId));
+                }
+            }
             case ADD -> {
                 if (group && !isGroupAdmin(chatId, telegramUserId)) {
                     send(chatId, "Добавлять домашки в группе могут только администраторы.");
@@ -548,6 +557,7 @@ public class DomashkaUpdateProcessor {
             rememberNavigationMessage(chatId, userId, true, delivered != null ? delivered : messageId);
             return;
         }
+        boolean navigationMoved = false;
         try {
             switch (data.getAction()) {
             case TODAY, TOMORROW, WEEK, DOM, OPEN_SUBJECT, OPEN_COMPLETED_SUBJECT, ALL_COMPLETED -> { }
@@ -561,9 +571,16 @@ public class DomashkaUpdateProcessor {
             case MENU -> {
                 Integer promptMessageId = session.getPromptMessageId();
                 session.reset();
-                if (group) deleteMessage(chatId, promptMessageId);
                 forgetCardView(chatId, messageId);
-                edit(chatId, messageId, mainMenuText(), menuKeyboard(group, userId));
+                if (group) {
+                    deleteMessage(chatId, promptMessageId);
+                    deleteMessage(chatId, messageId);
+                    navigationMoved = true;
+                    showNavigationMessage(chatId, userId, true, null,
+                            mainMenuText(), menuKeyboard(true, userId));
+                } else {
+                    edit(chatId, messageId, mainMenuText(), menuKeyboard(false, userId));
+                }
             }
             case ADD -> {
                 if (group && !isGroupAdmin(chatId, userId)) { send(chatId, "Добавлять домашки могут только администраторы."); return; }
@@ -778,7 +795,7 @@ public class DomashkaUpdateProcessor {
                     edit(chatId, messageId, "Эта настройка пока не подключена.", backKeyboard());
             }
         } finally {
-            if (group && session.getState() == DialogState.IDLE) {
+            if (group && !navigationMoved && session.getState() == DialogState.IDLE) {
                 rememberNavigationMessage(chatId, userId, true, messageId);
             }
         }
