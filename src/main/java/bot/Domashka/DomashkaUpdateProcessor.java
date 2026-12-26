@@ -152,10 +152,11 @@ public class DomashkaUpdateProcessor {
             session.reset();
             if (group) {
                 deleteMessage(chatId, promptMessageId);
-                deleteMessage(chatId, navigationMessageId);
                 if (dialogActive) deleteMessage(chatId, dialogMessageId);
+                if (!isNavigationCommand(command.get())) deleteMessage(chatId, navigationMessageId);
             }
-            handleCommand(message, command.get());
+            handleCommand(message, command.get(),
+                    isNavigationCommand(command.get()) ? navigationMessageId : null);
             return;
         }
         if (session.getState() == DialogState.IDLE) {
@@ -168,7 +169,8 @@ public class DomashkaUpdateProcessor {
         handleDialogMessage(message, session, group);
     }
 
-    private void handleCommand(Message message, BotCommand command) throws Exception {
+    private void handleCommand(Message message, BotCommand command,
+                               Integer navigationEditMessageId) throws Exception {
         long chatId = message.getChatId();
         long telegramUserId = message.getFrom().getId();
         boolean group = isGroup(message);
@@ -180,18 +182,23 @@ public class DomashkaUpdateProcessor {
         }
 
         switch (command) {
-            case START -> rememberNavigationMessage(chatId, telegramUserId, group,
-                    send(chatId, startText(group), backKeyboard()));
+            case START -> showNavigationMessage(chatId, telegramUserId, group,
+                    navigationEditMessageId, startText(group), backKeyboard());
             case RESTART -> {
                 sessions.get(chatId, telegramUserId).reset();
-                send(chatId, "Бот перезапущен. Начнём заново.");
-                rememberNavigationMessage(chatId, telegramUserId, group,
-                        showMenu(chatId, group, telegramUserId));
+                if (group) {
+                    showNavigationMessage(chatId, telegramUserId, true, navigationEditMessageId,
+                            "Бот перезапущен. Начнём заново.\n\n" + mainMenuText(),
+                            menuKeyboard(true, telegramUserId));
+                } else {
+                    send(chatId, "Бот перезапущен. Начнём заново.");
+                    send(chatId, mainMenuText(), menuKeyboard(false, telegramUserId));
+                }
             }
-            case HELP -> rememberNavigationMessage(chatId, telegramUserId, group,
-                    send(chatId, helpText(group), backKeyboard()));
-            case MENU -> rememberNavigationMessage(chatId, telegramUserId, group,
-                    showMenu(chatId, group, telegramUserId));
+            case HELP -> showNavigationMessage(chatId, telegramUserId, group,
+                    navigationEditMessageId, helpText(group), backKeyboard());
+            case MENU -> showNavigationMessage(chatId, telegramUserId, group,
+                    navigationEditMessageId, mainMenuText(), menuKeyboard(group, telegramUserId));
             case ADD -> {
                 if (group && !isGroupAdmin(chatId, telegramUserId)) {
                     send(chatId, "Добавлять домашки в группе могут только администраторы.");
@@ -755,13 +762,25 @@ public class DomashkaUpdateProcessor {
         }
     }
 
-    private Message showMenu(long chatId, boolean group, long userId) throws Exception {
-        return send(chatId, mainMenuText(), menuKeyboard(group, userId));
+    private void showNavigationMessage(long chatId, long userId, boolean group, Integer editMessageId,
+                                       String text, InlineKeyboardMarkup keyboard) throws Exception {
+        Integer delivered;
+        if (group && editMessageId != null) {
+            delivered = edit(chatId, editMessageId, text, keyboard);
+        } else {
+            Message sent = send(chatId, text, keyboard);
+            delivered = sent == null ? null : sent.getMessageId();
+        }
+        if (group && delivered != null) {
+            sessions.get(chatId, userId).setNavigationMessageId(delivered);
+        }
     }
 
-    private void rememberNavigationMessage(long chatId, long userId, boolean group, Message message) {
-        if (!group || message == null) return;
-        sessions.get(chatId, userId).setNavigationMessageId(message.getMessageId());
+    private boolean isNavigationCommand(BotCommand command) {
+        return switch (command) {
+            case START, RESTART, HELP, MENU -> true;
+            default -> false;
+        };
     }
 
     private String mainMenuText() {
